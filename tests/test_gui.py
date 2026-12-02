@@ -12,11 +12,16 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 pytest.importorskip("PySide6")
 
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QLabel
 
 from ic2v import preferences
 from ic2v.gui import ConversionWorker, MainWindow
 from ic2v.service import ConversionRequest, ConversionResult, NestedMode
+
+
+def queue_row_text(window, index):
+    row = window.queue.itemWidget(window.queue.item(index))
+    return "\n".join(label.text() for label in row.findChildren(QLabel))
 
 
 def test_empty_window_paints_without_type_errors(qtbot):
@@ -31,7 +36,7 @@ def test_initial_paths_populate_independent_jobs(qtbot, images):
     window = MainWindow([str(images)])
     qtbot.addWidget(window)
     assert window.queue.count() == 1
-    assert "3 image frames" in window.queue.item(0).text()
+    assert "3 image frames" in queue_row_text(window, 0)
     assert window.convert_button.isEnabled()
 
 
@@ -44,18 +49,18 @@ def test_nested_folder_modes_rebuild_the_output_plan(qtbot, images):
     qtbot.addWidget(window)
     assert window.nested_mode.currentData() == NestedMode.DIRECT.value
     assert window.queue.count() == 1
-    assert "3 image frames" in window.queue.item(0).text()
+    assert "3 image frames" in queue_row_text(window, 0)
     window.nested_mode.setCurrentIndex(
         window.nested_mode.findData(NestedMode.FLATTEN.value)
     )
     assert window.queue.count() == 1
-    assert "5 image frames" in window.queue.item(0).text()
+    assert "5 image frames" in queue_row_text(window, 0)
     window.nested_mode.setCurrentIndex(
         window.nested_mode.findData(NestedMode.SEPARATE.value)
     )
     assert window.queue.count() == 2
-    assert "images / scene2" in window.queue.item(1).text()
-    assert "→  scene2.mp4" in window.queue.item(1).text()
+    assert "images / scene2" in queue_row_text(window, 1)
+    assert "→  scene2.mp4" in queue_row_text(window, 1)
 
 
 def test_saved_nested_mode_selects_dropdown(qtbot):
@@ -86,7 +91,7 @@ def test_empty_sources_do_not_shift_worker_job_indices(qtbot, images, tmp_path):
     window = MainWindow([str(empty), str(images)])
     qtbot.addWidget(window)
     assert window.queue.count() == 2
-    assert "No image frames found" in window.queue.item(0).text()
+    assert "No image frames found" in queue_row_text(window, 0)
     requests = window._requests()
     assert len(requests) == 1
     assert requests[0].input_dir == images

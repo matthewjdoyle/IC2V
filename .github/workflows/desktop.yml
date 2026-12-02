@@ -5,86 +5,171 @@ on:
   push:
     tags: ['v*']
 
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  build-windows-ffmpeg:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Windows cross-compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends g++-mingw-w64-x86-64-win32 nasm pkg-config
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-win32
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-win32
+      - name: Build FFmpeg and archive its sources
+        run: bash packaging/build-ffmpeg-windows.sh build/ffmpeg-windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ic2v-windows-ffmpeg
+          path: build/ffmpeg-windows
+          if-no-files-found: error
+          overwrite: true
+
   build:
+    needs: build-windows-ffmpeg
     runs-on: windows-latest
     permissions:
       contents: read
-    env:
-      SIGNING_CERTIFICATE: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE }}
-      SIGNING_PASSWORD: ${{ secrets.WINDOWS_SIGNING_PASSWORD }}
+    outputs:
+      release_channel: ${{ steps.release.outputs.channel }}
     steps:
+      - name: Select Windows release channel
+        id: release
+        shell: pwsh
+        run: |
+          $channel = 'artifact'
+          if ($env:GITHUB_EVENT_NAME -eq 'push' -and $env:GITHUB_REF_TYPE -eq 'tag') {
+            $channel = 'signed'
+            if ($env:GITHUB_REF_NAME -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+-preview\.[0-9]+$') {
+              $channel = 'preview'
+            }
+          }
+          "channel=$channel" >> $env:GITHUB_OUTPUT
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           architecture: x64
+      - uses: actions/download-artifact@v4
+        with:
+          name: ic2v-windows-ffmpeg
+          path: build/ffmpeg-windows
+      - name: Install Inno Setup 6
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+          $url = 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe'
+          Invoke-WebRequest -Uri $url -OutFile $installer
+          $signature = Get-AuthenticodeSignature -LiteralPath $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Pyrsys B\.V\.(,|$)') {
+            throw 'The Inno Setup download did not have a valid signature from Pyrsys B.V.'
+          }
+          $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0) { throw "Inno Setup installation failed: $($setup.ExitCode)" }
       - name: Install dependencies
         run: python -m pip install -e ".[test,desktop,desktop-test,build]"
       - name: Test
         shell: pwsh
         run: |
-          $env:IC2V_TEST_FFMPEG = python -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())"
+          $env:IC2V_TEST_FFMPEG = (Resolve-Path -LiteralPath 'build\ffmpeg-windows\ffmpeg.exe').Path
           python -m pytest -q --basetemp "$env:RUNNER_TEMP\pytest"
-      - name: Build application
-        shell: pwsh
-        run: |
-          python -m PyInstaller --noconfirm packaging/ic2v-gui.spec
-          python -m pip freeze | Set-Content dist\IC2V\BUILD_INFO.txt
-      - name: Require signing credentials for tagged releases
-        if: startsWith(github.ref, 'refs/tags/')
-        shell: pwsh
-        run: |
-          if (-not $env:SIGNING_CERTIFICATE -or -not $env:SIGNING_PASSWORD) {
-            throw "Tagged desktop releases require Windows signing secrets."
-          }
-      - name: Sign application
-        if: env.SIGNING_CERTIFICATE != ''
-        shell: pwsh
-        run: |
-          $certificate = Join-Path $env:RUNNER_TEMP "ic2v-signing.pfx"
-          [IO.File]::WriteAllBytes($certificate, [Convert]::FromBase64String($env:SIGNING_CERTIFICATE))
-          & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certificate /p $env:SIGNING_PASSWORD dist\IC2V\IC2V.exe
-          if ($LASTEXITCODE -ne 0) { throw "Executable signing failed." }
       - name: Build installer
         shell: pwsh
+        env:
+          RELEASE_CHANNEL: ${{ steps.release.outputs.channel }}
+          SIGNING_CERTIFICATE: ${{ steps.release.outputs.channel == 'signed' && secrets.WINDOWS_SIGNING_CERTIFICATE || '' }}
+          SIGNING_PASSWORD: ${{ steps.release.outputs.channel == 'signed' && secrets.WINDOWS_SIGNING_PASSWORD || '' }}
         run: |
-          $env:IC2V_VERSION = python -c "import ic2v; print(ic2v.__version__)"
-          if ("${{ github.ref }}".StartsWith("refs/tags/")) {
-            $env:IC2V_VERSION = "${{ github.ref_name }}".TrimStart("v")
-          }
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\windows-installer.iss
-      - name: Sign installer
-        if: env.SIGNING_CERTIFICATE != ''
-        shell: pwsh
-        run: |
-          $certificate = Join-Path $env:RUNNER_TEMP "ic2v-signing.pfx"
-          $installer = Get-ChildItem dist\IC2V-*-setup.exe | Select-Object -First 1
-          & signtool sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certificate /p $env:SIGNING_PASSWORD $installer.FullName
-          if ($LASTEXITCODE -ne 0) { throw "Installer signing failed." }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:IC2V_VERSION = $env:GITHUB_REF_NAME.Substring(1) }
+          .\packaging\build-windows.ps1 -FfmpegBundle 'build\ffmpeg-windows' -RequireSigning:($env:RELEASE_CHANNEL -eq 'signed')
       - name: Install and smoke test
         shell: pwsh
         run: |
-          $installer = Get-ChildItem dist\IC2V-*-setup.exe | Select-Object -First 1
-          Start-Process $installer.FullName -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
-          $installed = Join-Path $env:LOCALAPPDATA 'Programs\IC2V\IC2V.exe'
-          if (-not (Test-Path $installed)) { throw "Installed executable was not found." }
+          $installer = (Resolve-Path -LiteralPath 'dist\IC2V-windows-x64-setup.exe').Path
+          $setup = Start-Process $installer -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait -PassThru -WindowStyle Hidden
+          if ($setup.ExitCode -ne 0) { throw "IC2V installation failed: $($setup.ExitCode)" }
+          $installed = Join-Path $env:LOCALAPPDATA 'Programs\IC2V'
           $sendTo = Join-Path $env:APPDATA 'Microsoft\Windows\SendTo\IC2V.lnk'
-          if (-not (Test-Path $sendTo)) { throw "Send To shortcut was not installed." }
-          $smoke = Start-Process $installed -ArgumentList '--smoke-test' -Wait -PassThru -WindowStyle Hidden
+          if (-not (Test-Path -LiteralPath $sendTo)) { throw "Send To shortcut was not installed." }
+          $bundled = Get-FileHash -LiteralPath (Join-Path $installed '_internal\ffmpeg.exe')
+          $expected = Get-FileHash -LiteralPath 'build\ffmpeg-windows\ffmpeg.exe'
+          if ($bundled.Hash -ne $expected.Hash) { throw "Installed FFmpeg differs from the tested build." }
+          if (-not (Test-Path -LiteralPath (Join-Path $installed 'THIRD_PARTY_NOTICES.md'))) {
+            throw "Third-party notices were not installed."
+          }
+          $installedLicense = Get-FileHash -LiteralPath (Join-Path $installed '_internal\LICENSE')
+          $projectLicense = Get-FileHash -LiteralPath 'LICENSE'
+          if ($installedLicense.Hash -ne $projectLicense.Hash) { throw "Installed IC2V license differs from the source file." }
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $smoke = Start-Process (Join-Path $installed 'IC2V.exe') -ArgumentList '--smoke-test' -Wait -PassThru -WindowStyle Hidden
           if ($smoke.ExitCode -ne 0) { throw "Packaged encoder smoke test failed." }
-      - name: Checksums
-        shell: pwsh
-        run: |
-          Get-FileHash dist\IC2V-*-setup.exe -Algorithm SHA256 |
-            ForEach-Object { "$($_.Hash.ToLower())  $([IO.Path]::GetFileName($_.Path))" } |
-            Set-Content dist\SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: ic2v-windows-${{ github.run_number }}
+          name: ic2v-windows
           path: |
-            dist/IC2V-*-setup.exe
+            dist/IC2V-windows-x64-setup.exe
+            dist/IC2V-ffmpeg-source.tar.gz
+            dist/IC2V-qt-source.zip
             dist/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+
+  publish-windows:
+    if: needs.build.outputs.release_channel == 'preview' || needs.build.outputs.release_channel == 'signed'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ic2v-windows
+          path: windows-release
+      - name: Publish Windows release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_CHANNEL: ${{ needs.build.outputs.release_channel }}
+        working-directory: windows-release
+        run: |
+          tr -d '\r' < SHA256SUMS.txt | sha256sum --strict --check
+          tag="$GITHUB_REF_NAME"
+          title="IC2V $tag"
+          asset_url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag"
+          release_flags=(--latest)
+          notice=''
+          if [[ "$RELEASE_CHANNEL" == preview ]]; then
+            title="$title (unsigned Windows preview)"
+            release_flags=(--title "$title" --prerelease --latest=false)
+            notice='This preview is unsigned. Windows may show an Unknown publisher or SmartScreen warning.'
+          fi
+          if is_draft="$(gh release view "$tag" --json isDraft --jq .isDraft)"; then
+            if [[ "$is_draft" == false ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            {
+              if [[ -n "$notice" ]]; then printf '%s\n\n' "$notice"; fi
+              printf '%s\n' \
+                'Run the Windows x64 installer to install IC2V. Python and FFmpeg are included.' \
+                '' \
+                "The corresponding sources are available for [FFmpeg]($asset_url/IC2V-ffmpeg-source.tar.gz) and [Qt, PySide6, and Shiboken]($asset_url/IC2V-qt-source.zip)." \
+                'Use `SHA256SUMS.txt` to verify the installer and source archives.'
+            } > "$RUNNER_TEMP/release-notes.md"
+            gh release create "$tag" --verify-tag --draft --title "$title" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+          gh release upload "$tag" IC2V-windows-x64-setup.exe IC2V-ffmpeg-source.tar.gz \
+            IC2V-qt-source.zip SHA256SUMS.txt --clobber
+          gh release edit "$tag" --draft=false "${release_flags[@]}"
 
   build-macos:
     runs-on: macos-latest

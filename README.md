@@ -1,12 +1,26 @@
 # IC2V
 
-Image Collection 2 Video converts collections of PNG images into MP4, WebM,
-MOV, or animated GIF files using FFmpeg. It supports single collections and
-batch conversion on Windows, macOS, and Linux.
+Image Collection 2 Video converts folders of images into MP4, WebM, MOV, or
+animated GIF files using FFmpeg. Process one collection or a batch on Windows,
+macOS, and Linux.
 
 ## Installation
 
-Requires Python 3.11 or later and an FFmpeg executable.
+### Windows x64 installer
+
+When a Windows release is available, download `IC2V-windows-x64-setup.exe`
+under **Assets** on [GitHub Releases](https://github.com/matthewjdoyle/IC2V/releases).
+
+The installer includes Python, FFmpeg, and the desktop app. It installs for the
+current user and runs offline once downloaded. The release includes matching
+FFmpeg and Qt source archives and SHA-256 checksums. Unsigned previews are
+labelled as prereleases. Windows may show a publisher or SmartScreen warning
+when opening a preview.
+
+### Run from source
+
+From a checkout of this repository, install the command-line tools with
+Python 3.11 or later.
 
 ```sh
 pip install .
@@ -41,28 +55,31 @@ are available without a terminal.
 
 The **Folder contents** setting controls nested folders:
 
-- **This folder only** (default) uses PNGs directly inside the selected folder.
-- **Combine all subfolders** recursively flattens every PNG into one output,
-  ordered naturally by its relative folder path and filename.
+- **This folder only** (default) uses supported images directly inside the
+  selected folder.
+- **Combine all subfolders** recursively combines supported images into one
+  output, ordered naturally by relative folder path and filename.
 - **Separate video per folder** recursively creates one output for every folder
-  that directly contains PNGs. Each output is saved beside that frame folder
-  unless a common output directory is selected.
+  that directly contains supported images. Each output is saved beside its
+  frame folder unless you select a common output directory.
 
-The packaged Windows installer includes FFmpeg and creates Start menu and
-**Send to → IC2V** shortcuts. Select one or more folders in Explorer and use
-Send to to open them together in the conversion queue. Building the installer
-requires the `build` extra, PyInstaller, and Inno Setup 6:
+The Windows installer creates Start menu and **Send to → IC2V** shortcuts.
+Use the Send to shortcut in Explorer to queue one or more folders together.
+To build a test installer locally, install Inno Setup 6 and run these commands.
 
 ```powershell
 python -m pip install -e ".[desktop,build]"
 .\packaging\build-windows.ps1
 ```
 
-Review `packaging/THIRD_PARTY_NOTICES.md` and the exact bundled FFmpeg build
-before distributing an installer. Public releases should be Authenticode
-signed.
+The local installer is written to `dist/windows-local/IC2V-windows-x64-setup.exe`.
+For source archives, signing, and publishing, see the
+[Windows release instructions](packaging/WINDOWS_RELEASE.md).
 
 ## Convert a collection
+
+IC2V reads PNG, JPEG, WebP, GIF, BMP, and TIFF images. Extensions are
+case-insensitive, and a folder can contain a mix of these formats.
 
 ```sh
 ic2v convert "path/to/images" --output "movie.mp4"
@@ -71,10 +88,10 @@ ic2v convert "path/to/images" --output "movie.mov" --fps 24 --size 1920x1080
 ic2v convert "path/to/images" --output "movie.gif" --fps 6 --background white
 ```
 
-The output extension selects the format. Only PNG files directly inside the
-input directory are included; `.PNG` also works. Filenames sort naturally, so
-`frame2.png` comes before `frame10.png`. Equal natural keys use the original
-filename as a deterministic tie-breaker. Each image contributes one frame.
+The output extension selects the video or animation format. The command reads
+supported images directly inside the input directory. Filenames sort naturally,
+so `frame2.jpg` comes before `frame10.png`. The original filename breaks ties.
+Each input file contributes one frame.
 
 Without `--fps`, the CLI asks you to choose 6, 12, 24, 30, or a custom positive
 decimal FPS. The previous selection is the default, but you must confirm it
@@ -95,16 +112,16 @@ ic2v batch "path/to/collections" --output-dir "videos" --format mp4
 ic2v batch "path/to/collections" --output-dir "gifs" --format gif --fps 12
 ```
 
-Each immediate child folder becomes one output named after that folder.
-For example, `collections/scene1/*.png` becomes `videos/scene1.mp4`.
-Batch conversion does not recurse and does not include PNGs directly in the
-root. The default format is MP4. FPS is selected once for the whole batch;
-the default canvas is calculated separately for each collection.
+Each immediate child folder becomes one output named after that folder. For
+example, the images in `collections/scene1` produce `videos/scene1.mp4`.
+Batch conversion reads images directly inside each child folder. The default
+format is MP4. FPS is selected once for the whole batch, and the default
+canvas is calculated separately for each collection.
 
-Folders without PNGs are skipped. A failed collection is reported and the
-remaining folders continue. The final summary counts successes, skips, and
-failures. Any failed collection, or no eligible collections, yields a nonzero
-exit code. Successful batches return zero.
+IC2V skips folders without supported images. If a collection fails, IC2V
+reports the error and continues with the remaining folders. The final summary
+counts successes, skips, and failures. Any failed collection, or no eligible
+collections, yields a nonzero exit code. Successful batches return zero.
 
 ## Dimensions, formats, and existing files
 
@@ -115,7 +132,7 @@ dimensions produce a warning that padding may appear. An aspect-ratio mismatch
 with an explicit canvas also produces a warning.
 
 Padding defaults to black. Use `--background white` or a quoted hex color such
-as `--background "#e0e0e0"` to change it. Transparent PNG pixels are composited
+as `--background "#e0e0e0"` to change it. Transparent pixels are composited
 onto the same opaque background. Video dimensions are rounded up to even
 numbers when necessary; the actual canvas is reported.
 
@@ -156,5 +173,11 @@ python -m pytest -q
 Integration tests require FFmpeg on PATH or an `IC2V_TEST_FFMPEG` environment
 variable pointing to the executable. They are skipped if neither is present.
 CI runs unit and real encoding tests on Windows, macOS, and Linux with Python
-3.11 and the latest stable Python. CI uses `imageio-ffmpeg` only to provision a
-test executable; it is not an application dependency.
+3.11 and the latest stable Python. The cross-platform test workflow uses
+`imageio-ffmpeg` to provision FFmpeg. The Windows desktop workflow tests the
+FFmpeg executable it bundles in the installer.
+
+## License
+
+IC2V’s code is licensed under the MIT License. Bundled components have their
+own licenses. [MIT License](LICENSE) · [Third-party notices](packaging/THIRD_PARTY_NOTICES.md)

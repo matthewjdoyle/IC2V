@@ -1,12 +1,14 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "ic2v"
 version = "0.1.0"
-description = "Convert PNG image collections into videos and animated GIFs with FFmpeg"
+description = "Convert image collections into videos and animated GIFs with FFmpeg"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = ["typer>=0.12,<1", "Pillow>=10,<13", "platformdirs>=4,<5"]
 

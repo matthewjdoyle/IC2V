@@ -3,7 +3,11 @@
 #if AppVersion == ""
   #define AppVersion "0.1.0"
 #endif
-#define SourceDir "..\dist\IC2V"
+#define OutputPath GetEnv("IC2V_DIST_PATH")
+#if OutputPath == ""
+  #define OutputPath "..\dist\windows-local"
+#endif
+#define SourceDir OutputPath + "\IC2V"
 
 [Setup]
 AppId={{7A850668-3249-4A47-9857-9828507CFE01}
@@ -12,8 +16,8 @@ AppVersion={#AppVersion}
 DefaultDirName={localappdata}\Programs\IC2V
 DefaultGroupName=IC2V
 PrivilegesRequired=lowest
-OutputDir=..\dist
-OutputBaseFilename=IC2V-{#AppVersion}-windows-x64-setup
+OutputDir={#OutputPath}
+OutputBaseFilename=IC2V-windows-x64-setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
@@ -24,7 +28,6 @@ CloseApplications=yes
 
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
-Source: "THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Shortcuts:"; Flags: unchecked
