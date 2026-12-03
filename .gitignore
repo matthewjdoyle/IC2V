@@ -9,3 +9,5 @@ dist/
 
 tests/test-assets/
 tests/test-output/
+/examples/images/01_pixel_campfire_6fps
+/examples/images/02_paper_lighthouse_12fps
