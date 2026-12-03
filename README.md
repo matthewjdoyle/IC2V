@@ -8,8 +8,8 @@ macOS, and Linux.
 
 ### Windows x64 installer
 
-When a Windows release is available, download `IC2V-windows-x64-setup.exe`
-under **Assets** on [GitHub Releases](https://github.com/matthewjdoyle/IC2V/releases).
+Download `IC2V-windows-x64-setup.exe` under **Assets** on
+[GitHub Releases](https://github.com/matthewjdoyle/IC2V/releases).
 
 The installer includes Python, FFmpeg, and the desktop app. It installs for the
 current user and runs offline once downloaded. The release includes matching
