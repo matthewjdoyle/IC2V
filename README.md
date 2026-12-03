@@ -73,8 +73,6 @@ python -m pip install -e ".[desktop,build]"
 ```
 
 The local installer is written to `dist/windows-local/IC2V-windows-x64-setup.exe`.
-For source archives, signing, and publishing, see the
-[Windows release instructions](packaging/WINDOWS_RELEASE.md).
 
 ## Convert a collection
 
