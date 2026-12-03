@@ -15,6 +15,15 @@ from ic2v.cli import app
 from ic2v.service import ConversionRequest, NestedMode, convert_request, plan_collections
 
 
+def decode_rgb_frames(ffmpeg, media):
+    """Decode a video or GIF to raw RGB24 frames without resampling."""
+    return subprocess.run(
+        [ffmpeg, "-v", "error", "-i", str(media), "-f", "rawvideo",
+         "-pix_fmt", "rgb24", "-fps_mode", "passthrough", "-"],
+        capture_output=True, check=True,
+    ).stdout
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("format", ["mp4", "webm", "mov", "gif"])
 def test_formats_frame_order_dimensions_timing_and_collisions(images, tmp_path, ffmpeg, format):
@@ -27,8 +36,7 @@ def test_formats_frame_order_dimensions_timing_and_collisions(images, tmp_path, 
     assert original
 
     # Decode to fixed-size RGB frames to verify dimensions, count, and natural order.
-    decoded = subprocess.run([ffmpeg, "-v", "error", "-i", str(output), "-f", "rawvideo",
-                              "-pix_fmt", "rgb24", "-vsync", "0", "-"], capture_output=True, check=True).stdout
+    decoded = decode_rgb_frames(ffmpeg, output)
     frame_bytes = 32 * 24 * 3
     assert len(decoded) == frame_bytes * 3
     pixels = [decoded[i * frame_bytes:i * frame_bytes + 3] for i in range(3)]
@@ -73,9 +81,7 @@ def test_real_batch_mixed_images_and_corrupt_collection(tmp_path, ffmpeg):
     assert "32x26" in result.output
     assert "1 succeeded, 1 skipped, 1 failed" in result.output
     assert [path.name for path in output_dir.iterdir()] == ["scene2.mp4"]
-    decoded = subprocess.run([ffmpeg, "-v", "error", "-i", str(output_dir / "scene2.mp4"),
-                              "-f", "rawvideo", "-pix_fmt", "rgb24", "-vsync", "0", "-"],
-                             capture_output=True, check=True).stdout
+    decoded = decode_rgb_frames(ffmpeg, output_dir / "scene2.mp4")
     assert len(decoded) == 32 * 26 * 3 * 2
 
 
@@ -95,11 +101,7 @@ def test_recursive_flatten_encodes_naturally_ordered_nested_frames(tmp_path, ffm
         root, output, fps=6, ffmpeg=ffmpeg, paths=job.paths,
     ))
     assert result.output == output
-    decoded = subprocess.run(
-        [ffmpeg, "-v", "error", "-i", str(output), "-f", "rawvideo",
-         "-pix_fmt", "rgb24", "-vsync", "0", "-"],
-        capture_output=True, check=True,
-    ).stdout
+    decoded = decode_rgb_frames(ffmpeg, output)
     frame_bytes = 16 * 16 * 3
     pixels = [decoded[index * frame_bytes:index * frame_bytes + 3] for index in range(3)]
     assert pixels[0][0] > 200 and pixels[0][1] < 30
