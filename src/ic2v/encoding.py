@@ -9,6 +9,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import uuid
 
@@ -29,10 +30,18 @@ def resolve_ffmpeg(explicit: str | None) -> str:
 def run_ffmpeg(arguments: list[str], cancelled: Callable[[], bool] | None = None) -> str:
     # communicate() drains stderr while FFmpeg runs; cancellation must reap the child
     # before temporary files can be removed, particularly on Windows.
+    popen_kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
     try:
-        process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                   text=True, encoding="utf-8", errors="replace")
+        process = subprocess.Popen(arguments, **popen_kwargs)
     except OSError as exc:
         raise ConversionError(f"Could not start FFmpeg: {exc}") from exc
     try:

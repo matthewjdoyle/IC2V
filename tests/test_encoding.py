@@ -6,6 +6,8 @@ Author: M J Doyle
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 
@@ -95,9 +97,27 @@ def test_token_cancellation_terminates_and_reaps_ffmpeg(monkeypatch):
         def kill(self):
             raise AssertionError("graceful termination should have completed")
 
-    import subprocess
     process = Process()
     monkeypatch.setattr(encoding.subprocess, "Popen", lambda *args, **kwargs: process)
     with pytest.raises(ConversionError, match="cancelled"):
         encoding.run_ffmpeg(["ffmpeg"], lambda: True)
     assert process.terminated
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only subprocess flag")
+def test_run_ffmpeg_hides_console_window_on_windows(monkeypatch):
+    captured = {}
+
+    class Process:
+        returncode = 0
+
+        def communicate(self):
+            return "ok", ""
+
+    def fake_popen(args, **kwargs):
+        captured.update(kwargs)
+        return Process()
+
+    monkeypatch.setattr(encoding.subprocess, "Popen", fake_popen)
+    assert encoding.run_ffmpeg(["ffmpeg"]) == "ok"
+    assert captured.get("creationflags") == subprocess.CREATE_NO_WINDOW
