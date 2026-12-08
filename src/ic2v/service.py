@@ -125,7 +125,8 @@ def bundled_ffmpeg() -> str | None:
     if getattr(sys, "frozen", False):
         roots.append(Path(sys.executable).parent)
     for root in roots:
-        candidates = [root / "ffmpeg.exe", *root.glob("ffmpeg*.exe")]
+        names = ("ffmpeg.exe", "ffmpeg*.exe") if sys.platform == "win32" else ("ffmpeg", "ffmpeg*")
+        candidates = [root / names[0], *root.glob(names[1])]
         for candidate in candidates:
             if candidate.is_file():
                 return str(candidate)

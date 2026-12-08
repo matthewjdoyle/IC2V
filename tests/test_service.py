@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from ic2v import encoding
+from ic2v import encoding, service
 from ic2v.collection import ConversionCancelled
 from ic2v.service import (
     CancellationToken, ConversionRequest, NestedMode, Phase, convert_request,
@@ -20,6 +20,17 @@ def test_default_output_is_beside_collection(tmp_path):
     source = tmp_path / "shot one"
     assert default_output(source, "mp4") == tmp_path / "shot one.mp4"
     assert default_output(source, "gif", tmp_path / "exports") == tmp_path / "exports" / "shot one.gif"
+
+
+@pytest.mark.parametrize("platform,name", [
+    ("win32", "ffmpeg.exe"), ("linux", "ffmpeg-linux-x86_64"), ("darwin", "ffmpeg-macos-arm64"),
+])
+def test_bundled_ffmpeg_is_resolved_on_each_desktop_platform(tmp_path, monkeypatch, platform, name):
+    executable = tmp_path / name
+    executable.touch()
+    monkeypatch.setattr(service.sys, "platform", platform)
+    monkeypatch.setattr(service.sys, "_MEIPASS", str(tmp_path), raising=False)
+    assert service.bundled_ffmpeg() == str(executable)
 
 
 def test_nested_modes_plan_direct_flattened_and_separate_jobs(tmp_path):

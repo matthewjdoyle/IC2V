@@ -10,12 +10,19 @@ readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
-dependencies = ["typer>=0.12,<1", "Pillow>=10,<13", "platformdirs>=4,<5"]
+dependencies = ["typer>=0.12,<1", "Pillow>=13,<14", "pillow-heif>=1.9,<2", "platformdirs>=4,<5"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
 desktop = ["PySide6>=6.7,<7", "imageio-ffmpeg>=0.6,<1"]
-build = ["PyInstaller>=6.10,<7", "imageio-ffmpeg>=0.6,<1", "PySide6>=6.7,<7"]
+build = [
+    "PyInstaller>=6.10,<7", "imageio-ffmpeg>=0.6,<1", "PySide6>=6.7,<7",
+    "setuptools>=77.0.3", "wheel>=0.45,<1", "cmake>=3.26,<5",
+    "delvewheel>=1.9,<2; sys_platform == 'win32'",
+    "delocate>=0.12,<1; sys_platform == 'darwin'",
+    "auditwheel>=6,<7; sys_platform == 'linux'",
+    "patchelf>=0.17,<1; sys_platform == 'linux'",
+]
 desktop-test = ["pytest-qt>=4.4,<5"]
 
 [project.scripts]
@@ -23,7 +30,7 @@ ic2v = "ic2v.cli:app"
 ic2v-gui = "ic2v.gui:main"
 
 [tool.setuptools.package-data]
-ic2v = ["assets/*.svg", "assets/*.ico"]
+ic2v = ["assets/*.svg", "assets/*.ico", "assets/*.icns"]
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -9,7 +9,20 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from PIL import Image, ImageColor, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageColor, ImageOps
+from pillow_heif import register_heif_opener
+
+
+# HEIF's Pillow opener selects the primary image and handles its transforms.
+# Register before either the CLI or desktop worker starts opening images.
+register_heif_opener(thumbnails=False, depth_images=False, aux_images=False)
+
+SUPPORTED_IMAGE_EXTENSIONS = frozenset({
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif",
+    ".heic", ".heif",
+})
+IMAGE_READ_ERRORS = (OSError, ValueError, SyntaxError, EOFError, RuntimeError,
+                     Image.DecompressionBombError)
 
 
 class ConversionError(Exception):
@@ -28,7 +41,7 @@ def natural_key(path: Path) -> tuple:
 def discover(directory: Path) -> list[Path]:
     if not directory.is_dir():
         raise ConversionError(f"Input directory does not exist: {directory}")
-    return sorted((p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}),
+    return sorted((p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS),
                   key=natural_key)
 
 
@@ -43,7 +56,7 @@ def discover_recursive(directory: Path) -> list[Path]:
         raise ConversionError(f"Input directory does not exist: {directory}")
     try:
         paths = [path for path in directory.rglob("*")
-                 if path.is_file() and path.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tiff", ".tif"}]
+                 if path.is_file() and path.suffix.lower() in SUPPORTED_IMAGE_EXTENSIONS]
     except OSError as exc:
         raise ConversionError(f"Could not inspect nested folders in {directory}: {exc}") from exc
     return sorted(paths, key=lambda path: relative_natural_key(path, directory))
@@ -94,7 +107,7 @@ def inspect(paths: list[Path], size: tuple[int, int] | None, video: bool,
             with Image.open(path) as frame:
                 frame.load()
                 dimensions.append(frame.size)
-        except (OSError, ValueError, UnidentifiedImageError, Image.DecompressionBombError) as exc:
+        except IMAGE_READ_ERRORS as exc:
             raise ConversionError(f"Cannot read image {path}: {exc}") from exc
     canvas = size or (max(w for w, _ in dimensions), max(h for _, h in dimensions))
     if video:
@@ -133,5 +146,5 @@ def prepare(collection: Collection, directory: Path,
                 canvas.save(directory / f"frame-{index:08d}.png")
                 if progress is not None:
                     progress(index + 1, len(collection.paths))
-        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+        except IMAGE_READ_ERRORS as exc:
             raise ConversionError(f"Could not prepare image {path}: {exc}") from exc

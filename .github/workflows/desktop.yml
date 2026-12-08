@@ -74,6 +74,8 @@ jobs:
           if ($setup.ExitCode -ne 0) { throw "Inno Setup installation failed: $($setup.ExitCode)" }
       - name: Install dependencies
         run: python -m pip install -e ".[test,desktop,desktop-test,build]"
+      - name: Build decoder-only HEIF wheel
+        run: python packaging/build-heif.py --install
       - name: Test
         shell: pwsh
         run: |
@@ -106,9 +108,8 @@ jobs:
           $installedLicense = Get-FileHash -LiteralPath (Join-Path $installed '_internal\LICENSE')
           $projectLicense = Get-FileHash -LiteralPath 'LICENSE'
           if ($installedLicense.Hash -ne $projectLicense.Hash) { throw "Installed IC2V license differs from the source file." }
-          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          $smoke = Start-Process (Join-Path $installed 'IC2V.exe') -ArgumentList '--smoke-test' -Wait -PassThru -WindowStyle Hidden
-          if ($smoke.ExitCode -ne 0) { throw "Packaged encoder smoke test failed." }
+          python packaging/smoke-heif.py (Join-Path $installed 'IC2V.exe') "$env:RUNNER_TEMP\heif-smoke.mp4"
+          if ($LASTEXITCODE -ne 0) { throw "Installed HEIF conversion smoke test failed." }
       - uses: actions/upload-artifact@v4
         with:
           name: ic2v-windows
@@ -116,6 +117,7 @@ jobs:
             dist/IC2V-windows-x64-setup.exe
             dist/IC2V-ffmpeg-source.tar.gz
             dist/IC2V-qt-source.zip
+            dist/IC2V-heif-source.zip
             dist/SHA256SUMS.txt
           if-no-files-found: error
           overwrite: true
@@ -161,14 +163,14 @@ jobs:
               printf '%s\n' \
                 'Run the Windows x64 installer to install IC2V. Python and FFmpeg are included.' \
                 '' \
-                "The corresponding sources are available for [FFmpeg]($asset_url/IC2V-ffmpeg-source.tar.gz) and [Qt, PySide6, and Shiboken]($asset_url/IC2V-qt-source.zip)." \
+                "The corresponding sources are available for [FFmpeg]($asset_url/IC2V-ffmpeg-source.tar.gz), [Qt, PySide6, and Shiboken]($asset_url/IC2V-qt-source.zip), and the [HEIF decoder]($asset_url/IC2V-heif-source.zip)." \
                 'Use `SHA256SUMS.txt` to verify the installer and source archives.'
             } > "$RUNNER_TEMP/release-notes.md"
             gh release create "$tag" --verify-tag --draft --title "$title" \
               --notes-file "$RUNNER_TEMP/release-notes.md"
           fi
           gh release upload "$tag" IC2V-windows-x64-setup.exe IC2V-ffmpeg-source.tar.gz \
-            IC2V-qt-source.zip SHA256SUMS.txt --clobber
+            IC2V-qt-source.zip IC2V-heif-source.zip SHA256SUMS.txt --clobber
           gh release edit "$tag" --draft=false "${release_flags[@]}"
 
   build-macos:
@@ -187,9 +189,11 @@ jobs:
           name: ic2v-macos-${{ github.run_number }}
           path: |
             dist/IC2V-macos.dmg
+            dist/IC2V-heif-source.zip
+            dist/SHA256SUMS.txt
 
   build-linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -205,4 +209,6 @@ jobs:
           path: |
             dist/IC2V-linux-x86_64.tar.gz
             dist/*.AppImage
+            dist/IC2V-heif-source.zip
+            dist/SHA256SUMS.txt
 

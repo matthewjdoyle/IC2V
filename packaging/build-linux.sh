@@ -8,8 +8,12 @@ cd "$PROJECT_ROOT"
 rm -rf dist/ build/
 
 # Build using PyInstaller
+python3 packaging/build-heif.py --install
 python3 -m PyInstaller --noconfirm packaging/ic2v-gui.spec
 python3 -m pip freeze > dist/IC2V/BUILD_INFO.txt
+python3 packaging/stage-heif-notices.py dist/IC2V
+cp build/heif/IC2V-heif-source.zip dist/
+python3 packaging/smoke-heif.py dist/IC2V/IC2V build/heif-smoke.mp4
 
 echo "Packaging tarball..."
 cd dist
@@ -67,4 +71,5 @@ else
 fi
 
 mv IC2V*.AppImage dist/
+(cd dist && sha256sum IC2V-linux-x86_64.tar.gz IC2V*.AppImage IC2V-heif-source.zip > SHA256SUMS.txt)
 echo "Done! Linux artifacts are in dist/"

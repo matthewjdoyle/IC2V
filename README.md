@@ -13,7 +13,7 @@ Download `IC2V-windows-x64-setup.exe` under **Assets** on
 
 The installer includes Python, FFmpeg, and the desktop app. It installs for the
 current user and runs offline once downloaded. The release includes matching
-FFmpeg and Qt source archives and SHA-256 checksums. Unsigned previews are
+FFmpeg, Qt, and HEIF decoder source archives and SHA-256 checksums. Unsigned previews are
 labelled as prereleases. Windows may show a publisher or SmartScreen warning
 when opening a preview.
 
@@ -76,8 +76,15 @@ The local installer is written to `dist/windows-local/IC2V-windows-x64-setup.exe
 
 ## Convert a collection
 
-IC2V reads PNG, JPEG, WebP, GIF, BMP, and TIFF images. Extensions are
+IC2V reads PNG, JPEG, WebP, GIF, BMP, TIFF, and iPhone HEIC/HEIF images. Extensions are
 case-insensitive, and a folder can contain a mix of these formats.
+
+HEIC and HEIF photos work in both the command-line and desktop applications,
+including batch conversion and nested folders. The desktop app includes its
+decoder and needs no additional Windows image extensions or internet access.
+Each HEIF file contributes its primary photo as one frame, with rotation and
+mirroring applied. Higher bit depths are converted to the existing 8-bit image
+pipeline; HDR output, ProRAW/DNG, and Live Photo motion are not included.
 
 ```sh
 ic2v convert "path/to/images" --output "movie.mp4"
@@ -174,6 +181,22 @@ CI runs unit and real encoding tests on Windows, macOS, and Linux with Python
 3.11 and the latest stable Python. The cross-platform test workflow uses
 `imageio-ffmpeg` to provision FFmpeg. The Windows desktop workflow tests the
 FFmpeg executable it bundles in the installer.
+
+### Desktop decoder builds
+
+Desktop packaging builds a decoder-only `pillow-heif 1.9.0+ic2v.1` wheel from
+checksum-pinned sources, using shared `libheif 1.23.7` and `libde265 1.1.3`
+libraries. The build extra supplies CMake and wheel repair tools. Native builds
+also require Visual Studio 2022 C++ tools on Windows, Xcode command-line tools
+on macOS, or a C++20 compiler on Linux. All desktop build scripts build and
+install this wheel before freezing the app; packaging rejects upstream wheels
+and unexpected encoders. Source installations use the upstream `pillow-heif`
+package and its bundled component licenses.
+
+The decoder's matching sources, recipe, checksums, licenses, and library
+replacement instructions are included with each desktop app and release.
+See [HEIF decoder notices](packaging/HEIF-NOTICES.md). Tests use committed
+synthetic HEIC fixtures and need no HEIC encoder or network access.
 
 ## License
 

@@ -1,5 +1,10 @@
 # Third-party notices
 
+**HEIF photo decoding** uses a decoder-only build of pillow-heif with shared
+libheif and libde265 libraries. See `HEIF-NOTICES.md`, `licenses/HEIF`, and
+`sources/IC2V-heif-source.zip` for licenses, matching sources, and replacement
+instructions. The same source ZIP is available alongside release installers.
+
 **FFmpeg** runs as a separate executable. The Windows release build uses
 FFmpeg and x264 under GPL version 2 or later, libvpx under its BSD license
 and patent grant, zlib under the zlib license, and MinGW-w64's Winpthreads
@@ -20,7 +25,7 @@ for the Python and package versions used to build IC2V.
 
 ## Get the matching sources
 
-Download both source archives from the same release or Actions artifact as
+Download the source archives from the same release or Actions artifact as
 your installer. Use the accompanying `SHA256SUMS.txt` to verify the downloads.
 The Qt archive also records the upstream download URLs and checksums for its
 contents.

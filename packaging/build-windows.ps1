@@ -46,6 +46,7 @@ try {
     $workPath = Join-Path $distPath "pyinstaller-work"
     $releaseFfmpeg = Join-Path $distPath "IC2V-ffmpeg-source.tar.gz"
     $releaseQt = Join-Path $distPath "IC2V-qt-source.zip"
+    $releaseHeif = Join-Path $distPath "IC2V-heif-source.zip"
     $releaseChecksums = Join-Path $distPath "SHA256SUMS.txt"
 
     [IO.Directory]::CreateDirectory($distPath) | Out-Null
@@ -132,12 +133,15 @@ try {
         Remove-Item -LiteralPath $previousApp.FullName -Recurse -Force
     }
 
+    Invoke-Checked $python @((Join-Path $PSScriptRoot "build-heif.py"), "--install")
     Invoke-Checked $python @("-m", "PyInstaller", "--noconfirm", "--distpath", $distPath,
         "--workpath", $workPath, (Join-Path $PSScriptRoot "ic2v-gui.spec"))
     $buildInfo = Join-Path $appPath "BUILD_INFO.txt"
     Invoke-Checked $python @("--version") | Set-Content -LiteralPath $buildInfo
     Invoke-Checked $python @("-m", "pip", "list", "--format=freeze") |
         Add-Content -LiteralPath $buildInfo
+    Invoke-Checked $python @((Join-Path $PSScriptRoot "stage-heif-notices.py"), $appPath)
+    Copy-Item -LiteralPath (Join-Path $projectRoot "build\heif\IC2V-heif-source.zip") -Destination $releaseHeif -Force
     if ($FfmpegBundle) {
         $packagedFfmpeg = Join-Path $appPath "_internal\ffmpeg.exe"
         if ((Get-FileHash -LiteralPath $packagedFfmpeg -Algorithm SHA256).Hash -ne $expectedHash) {
@@ -152,6 +156,7 @@ try {
             ""
             "This local build uses an FFmpeg executable selected by imageio-ffmpeg."
             "See https://ffmpeg.org/legal.html and https://www.qt.io/qt-licensing."
+            "See HEIF-NOTICES.md for the bundled decoder and its matching sources."
         ) | Set-Content -LiteralPath (Join-Path $appPath "THIRD_PARTY_NOTICES.md")
     }
 
@@ -170,7 +175,7 @@ try {
         }
         Move-Item -LiteralPath $stagedQt -Destination $releaseQt -Force
         $stagedChecksums = Join-Path $workPath "SHA256SUMS.txt"
-        Get-FileHash -LiteralPath $installer, $releaseFfmpeg, $releaseQt -Algorithm SHA256 |
+        Get-FileHash -LiteralPath $installer, $releaseFfmpeg, $releaseQt, $releaseHeif -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($_.Path))" } |
             Set-Content -LiteralPath $stagedChecksums -Encoding ascii
         Move-Item -LiteralPath $stagedChecksums -Destination $releaseChecksums

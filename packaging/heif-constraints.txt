@@ -1,0 +1,2 @@
+# Only the locally built, decoder-only wheel may enter a desktop package.
+pillow-heif==1.9.0+ic2v.1
