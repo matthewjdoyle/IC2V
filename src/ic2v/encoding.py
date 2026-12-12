@@ -97,12 +97,18 @@ def command(executable: str, frames: Path, destination: Path, format: str,
     return args + ["-f", format, str(destination)]
 
 
+def candidate_name(requested: Path, number: int) -> Path:
+    """Return the name publish() tries on its numbered attempt (1 is the requested name)."""
+    if number == 1:
+        return requested
+    return requested.with_name(f"{requested.stem}-{number}{requested.suffix}")
+
+
 def publish(temporary: Path, requested: Path) -> Path:
     """Reserve a free name exclusively, then replace only our own reservation."""
     number = 1
     while True:
-        candidate = requested if number == 1 else requested.with_name(
-            f"{requested.stem}-{number}{requested.suffix}")
+        candidate = candidate_name(requested, number)
         try:
             fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
         except FileExistsError:

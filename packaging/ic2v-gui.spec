@@ -22,6 +22,8 @@ a = Analysis(
     datas=[
         (str(project / "LICENSE"), "."),
         (str(project / "src" / "ic2v" / "assets" / "ic2v.svg"), "ic2v/assets"),
+        (str(project / "src" / "ic2v" / "assets" / "chevron-down.svg"), "ic2v/assets"),
+        (str(project / "src" / "ic2v" / "assets" / "chevron-down-disabled.svg"), "ic2v/assets"),
         (str(icon), "ic2v/assets"),
     ] + heif_datas,
     hiddenimports=["_pillow_heif", *heif_imports],

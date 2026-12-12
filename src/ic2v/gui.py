@@ -1,313 +1,132 @@
 """
-PySide6 desktop interface and path-based OS integration entry point.
+PySide6 desktop window and path-based OS integration entry point.
 
 Author: M J Doyle
 """
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from pathlib import Path
 import os
-import platform
-import subprocess
 import sys
-import threading
 
-from PIL import Image, ImageOps
-from PySide6.QtCore import QSize, QThread, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import (
-    QAction, QColor, QDesktopServices, QFont, QIcon, QImage, QPainter, QPen, QPixmap,
-)
+from PySide6.QtCore import QSize, QThread, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton,
-    QScrollArea, QSizePolicy, QSplitter, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QFormLayout, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+    QSizePolicy, QSplitter, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 from . import encoding, preferences
-from .collection import (
-    ConversionCancelled, ConversionError,
-    parse_background, parse_size,
+from .collection import ConversionError, parse_background, parse_size
+from .desktop.instance import SingleInstance
+from .desktop.preview import PreviewPlayer, RenderSettings
+from .desktop.style import STYLESHEET
+from .desktop.system import (
+    app_icon, apply_dark_title_bar, reveal_in_file_manager, set_app_user_model_id,
+)
+from .desktop.widgets import DROP_HINT, DropList, JobRow, local_directory_paths
+from .desktop.workers import (
+    BackgroundRunner, ConversionWorker, JobOutcome, JobState, load_thumbnail_image,
 )
 from .service import (
-    CancellationToken, ConversionRequest, NestedMode, PlannedCollection,
-    ProgressEvent, convert_request, desktop_ffmpeg, plan_collections,
+    ConversionRequest, NestedMode, PlannedCollection, ProgressEvent,
+    convert_request, desktop_ffmpeg, plan_collections, predict_outputs,
 )
 
 
-def _local_directory_paths(mime_data) -> list[str]:
-    """Extract local directory paths from drag/drop MIME data, or [] if invalid."""
-    if mime_data is None or not mime_data.hasUrls():
-        return []
-    paths: list[str] = []
-    for url in mime_data.urls():
-        if not url.isLocalFile():
-            return []
-        local = url.toLocalFile()
-        if not local or not Path(local).is_dir():
-            return []
-        paths.append(local)
-    return paths
+MAX_PREVIEWS = 10
+THUMBNAIL_CACHE_LIMIT = 1000
+STATUS_LABELS = {
+    JobState.COMPLETE: "Complete", JobState.FAILED: "Failed", JobState.CANCELLED: "Cancelled",
+}
+MODE_NOTES = {
+    NestedMode.DIRECT: "Use images directly inside each selected folder.",
+    NestedMode.FLATTEN: "Combine images from all nested folders into one video.",
+    NestedMode.SEPARATE: "Create one video for every folder that contains images.",
+}
 
 
-def _app_icon() -> QIcon:
-    """Load the best available application icon for the current platform."""
-    assets = Path(__file__).with_name("assets")
-    if platform.system() == "Darwin":
-        candidates = ("ic2v.icns", "ic2v.svg", "ic2v.ico")
-    elif platform.system() == "Windows":
-        candidates = ("ic2v.ico", "ic2v.svg", "ic2v.icns")
-    else:
-        candidates = ("ic2v.svg", "ic2v.ico", "ic2v.icns")
-    for name in candidates:
-        path = assets / name
-        if path.is_file():
-            icon = QIcon(str(path))
-            if not icon.isNull():
-                return icon
-    return QIcon()
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
 
 
-def _load_thumbnail_pixmap(path: Path, max_size: tuple[int, int] = (50, 50)) -> QPixmap:
-    """Decode and scale an image thumbnail via Pillow (including HEIC/HEIF)."""
-    try:
-        with Image.open(path) as source:
-            transposed = ImageOps.exif_transpose(source)
-            transposed.thumbnail(max_size, Image.Resampling.LANCZOS)
-            rgba = transposed.convert("RGBA")
-            data = rgba.tobytes("raw", "RGBA")
-            qimage = QImage(
-                data, rgba.width, rgba.height, rgba.width * 4,
-                QImage.Format.Format_RGBA8888,
-            )
-            return QPixmap.fromImage(qimage.copy())
-    except Exception:
-        return QPixmap()
-
-
-def _reveal_windows(path: Path) -> bool:
-    """Reveal and select a file in Windows Explorer via the Shell API."""
-    import ctypes
-
-    ole32 = ctypes.windll.ole32
-    shell32 = ctypes.windll.shell32
-
-    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-    ole32.CoInitializeEx.restype = ctypes.c_long
-    ole32.CoUninitialize.argtypes = []
-    ole32.CoUninitialize.restype = None
-
-    shell32.ILCreateFromPathW.argtypes = [ctypes.c_wchar_p]
-    shell32.ILCreateFromPathW.restype = ctypes.c_void_p
-    shell32.SHOpenFolderAndSelectItems.argtypes = [
-        ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32,
-    ]
-    shell32.SHOpenFolderAndSelectItems.restype = ctypes.c_long
-    shell32.ILFree.argtypes = [ctypes.c_void_p]
-    shell32.ILFree.restype = None
-
-    COINIT_APARTMENTTHREADED = 0x2
-    hr_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-    initialized = hr_init in (0, 1)
-    try:
-        pidl = shell32.ILCreateFromPathW(os.path.normpath(str(path)))
-        if not pidl:
-            return False
-        try:
-            hr = shell32.SHOpenFolderAndSelectItems(pidl, 0, None, 0)
-            return hr == 0
-        finally:
-            shell32.ILFree(pidl)
-    finally:
-        if initialized:
-            ole32.CoUninitialize()
-
-
-def _reveal_in_file_manager(output: Path) -> bool:
-    """Reveal output in the OS file manager without blocking the GUI thread."""
-    system = platform.system()
-    if system == "Windows":
-        try:
-            if _reveal_windows(output):
-                return True
-        except Exception:
-            pass
-        normalized = os.path.normpath(str(output))
-        subprocess.Popen(f'explorer /select,"{normalized}"')
-        return True
-    if system == "Darwin":
-        subprocess.Popen(["open", "-R", str(output)])
-        return True
-    return QDesktopServices.openUrl(QUrl.fromLocalFile(str(output.parent)))
-
-
-class ConversionWorker(QThread):
-    job_started = Signal(int)
-    progress = Signal(int, object)
-    job_finished = Signal(int, str, str)
-
-    def __init__(self, requests: list[ConversionRequest],
-                 job_indices: list[int] | None = None) -> None:
-        super().__init__()
-        self.requests = requests
-        self.job_indices = job_indices or list(range(len(requests)))
-        self._lock = threading.Lock()
-        self._token: CancellationToken | None = None
-        self._stop_all = False
-
-    def cancel_current(self) -> None:
-        with self._lock:
-            if self._token is not None:
-                self._token.cancel()
-
-    def cancel_all(self) -> None:
-        with self._lock:
-            self._stop_all = True
-            if self._token is not None:
-                self._token.cancel()
-
-    def run(self) -> None:
-        checked: set[tuple[str, str]] = set()
-        for request_index, request in enumerate(self.requests):
-            index = self.job_indices[request_index]
-            with self._lock:
-                if self._stop_all:
-                    for pending in self.job_indices[request_index:]:
-                        self.job_finished.emit(pending, "cancelled", "Not started")
-                    break
-                token = CancellationToken()
-                self._token = token
-            self.job_started.emit(index)
-            try:
-                executable = request.ffmpeg or desktop_ffmpeg()
-                encoder_key = (executable, request.format)
-                if encoder_key not in checked:
-                    encoding.check_encoder(executable, request.format)
-                    checked.add(encoder_key)
-                effective = ConversionRequest(
-                    input_dir=request.input_dir,
-                    output=request.output,
-                    format=request.format,
-                    fps=request.fps,
-                    size=request.size,
-                    background=request.background,
-                    image_fit=request.image_fit,
-                    ffmpeg=executable,
-                    paths=request.paths,
-                )
-                result = convert_request(
-                    effective,
-                    lambda event, job=index: self.progress.emit(job, event),
-                    token,
-                    verify_encoder=False,
-                )
-                details = "\n".join((*result.warnings, str(result.output)))
-                self.job_finished.emit(index, "complete", details)
-            except ConversionCancelled:
-                self.job_finished.emit(index, "cancelled", "Conversion cancelled")
-            except Exception as exc:
-                self.job_finished.emit(index, "failed", str(exc))
-            finally:
-                with self._lock:
-                    self._token = None
-
-
-class DropList(QListWidget):
-    directories_dropped = Signal(list)
-    remove_requested = Signal()
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.setAcceptDrops(True)
-        self.setSelectionMode(QListWidget.SelectionMode.ExtendedSelection)
-        self.setAccessibleName("Planned video jobs")
-
-    def dragEnterEvent(self, event) -> None:
-        if _local_directory_paths(event.mimeData()):
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dragMoveEvent(self, event) -> None:
-        if _local_directory_paths(event.mimeData()):
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def dropEvent(self, event) -> None:
-        paths = _local_directory_paths(event.mimeData())
-        if paths:
-            self.directories_dropped.emit(paths)
-            event.acceptProposedAction()
-        else:
-            event.ignore()
-
-    def keyPressEvent(self, event) -> None:
-        if event.key() in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) and self.selectedItems():
-            self.remove_requested.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
-
-    def paintEvent(self, event) -> None:
-        super().paintEvent(event)
-        if self.count():
-            return
-        painter = QPainter(self.viewport())
-        frame = self.viewport().rect().adjusted(56, 54, -56, -88)
-        frame.setHeight(min(frame.height(), 116))
-        frame.moveCenter(self.viewport().rect().center())
-        painter.setPen(QPen(QColor("#77818c"), 1, Qt.PenStyle.DashLine))
-        painter.drawRect(frame)
-        painter.setPen(QColor("#f5f7fa"))
-        font = painter.font()
-        font.setPointSize(12)
-        font.setWeight(QFont.Weight.DemiBold)
-        painter.setFont(font)
-        painter.drawText(frame.adjusted(16, 12, -16, -12), Qt.AlignmentFlag.AlignCenter,
-                         "Drop folders here")
+def _duration_text(frames: int, fps: float) -> str:
+    """Playing time of a clip, e.g. "0.5 s", "12 s", "2:05" or "1:02:05"."""
+    seconds = frames / fps
+    if seconds < 10:
+        return f"{seconds:.2f}".rstrip("0").rstrip(".") + " s"
+    if seconds < 60:
+        return f"{seconds:.1f}".rstrip("0").rstrip(".") + " s"
+    whole = round(seconds)
+    hours, remainder = divmod(whole, 3600)
+    minutes, secs = divmod(remainder, 60)
+    return f"{hours}:{minutes:02d}:{secs:02d}" if hours else f"{minutes}:{secs:02d}"
 
 
 class MainWindow(QMainWindow):
     def __init__(self, initial_paths: list[str] | None = None) -> None:
         super().__init__()
         self.worker: ConversionWorker | None = None
+        self.tray_icon: QSystemTrayIcon | None = None
         self.sources: list[Path] = []
         self.jobs: list[PlannedCollection] = []
+        # Per-row results of the latest run, keyed by job index.
         self.outputs: dict[int, Path] = {}
-        self._thumbnail_cache: dict[tuple[Path, int, int], QPixmap] = {}
+        self._statuses: dict[int, str] = {}
+        self._warnings: dict[int, tuple[str, ...]] = {}
+        self._messages: dict[int, str] = {}
+        # Per-row (predicted output, rename note), refreshed while idle.
+        self._output_plan: list[tuple[Path, str]] = []
+        self._scanning = False
+        self._plan_generation = 0
+        self._thumbnail_generation = 0
+        self._pending_thumbnails: dict[tuple, list[QLabel]] = {}
+        self._thumbnail_cache: OrderedDict[tuple, QPixmap] = OrderedDict()
+        self._planner = BackgroundRunner(max_threads=1)
+        self._thumbnailer = BackgroundRunner(
+            max_threads=min(4, max(1, QThread.idealThreadCount() - 1)))
         self._last_valid_size: str = "1920x1080"
         self._last_saved_prefs: preferences.DesktopPreferences | None = None
         self._last_error: str = ""
         self._close_when_done = False
         self._quit_when_done = False
         self._tray_notified = False
-        self._pref_errors: list[str] = []
-        self._startup_errors: list[str] = []
+        # Folders forwarded by another launch while a queue was running.
+        self._deferred_paths: list[str] = []
         self.setWindowTitle("IC2V")
-        self.resize(1120, 800)
+        self.resize(1120, 880)
         self.setMinimumSize(900, 700)
         self.setAcceptDrops(True)
         self._build_ui()
-        self._load_preferences()
-        self._connect_preferences_signals()
+        pref_errors: list[str] = []
+        self._load_preferences(pref_errors.append)
+        self._connect_signals()
+        self._set_running(False)
+        self._refresh_preview_settings()
         self.add_directories(initial_paths or [])
-        if self._pref_errors:
-            pref_errors, self._pref_errors = self._pref_errors, []
+        if pref_errors:
             QTimer.singleShot(0, lambda: QMessageBox.warning(
                 self, "Could not load saved settings", "\n".join(pref_errors)))
         self._setup_tray()
-        self._setup_title_bar()
+        apply_dark_title_bar(self)
+
+    @property
+    def scanning(self) -> bool:
+        """True while the selected folders are being scanned in the background."""
+        return self._scanning
 
     def dragEnterEvent(self, event) -> None:
-        if self.worker is None and _local_directory_paths(event.mimeData()):
+        if self.worker is None and local_directory_paths(event.mimeData()):
             event.acceptProposedAction()
         else:
             event.ignore()
 
     def dragMoveEvent(self, event) -> None:
-        if self.worker is None and _local_directory_paths(event.mimeData()):
+        if self.worker is None and local_directory_paths(event.mimeData()):
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -316,40 +135,20 @@ class MainWindow(QMainWindow):
         if self.worker is not None:
             event.ignore()
             return
-        paths = _local_directory_paths(event.mimeData())
+        paths = local_directory_paths(event.mimeData())
         if paths:
             self.add_directories(paths)
             event.acceptProposedAction()
         else:
             event.ignore()
 
-    def _setup_title_bar(self) -> None:
-        if platform.system() == "Windows":
-            try:
-                import ctypes
-                DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-                DWMWA_CAPTION_COLOR = 35
-
-                set_window_attribute = ctypes.windll.dwmapi.DwmSetWindowAttribute
-                set_window_attribute.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
-                set_window_attribute.restype = ctypes.c_int32
-
-                hwnd = int(self.winId())
-
-                dark_mode = ctypes.c_int(1)
-                set_window_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, ctypes.byref(dark_mode), ctypes.sizeof(dark_mode))
-
-                # ABGR color: #090B0E -> R:09, G:0B, B:0E -> 0x000E0B09
-                caption_color = ctypes.c_int(0x000E0B09)
-                set_window_attribute(hwnd, DWMWA_CAPTION_COLOR, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
-            except Exception:
-                pass
+    # ----- System tray -------------------------------------------------------
 
     def _setup_tray(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         self.tray_icon = QSystemTrayIcon(self)
-        icon = _app_icon()
+        icon = app_icon()
         if not icon.isNull():
             self.tray_icon.setIcon(icon)
 
@@ -367,10 +166,14 @@ class MainWindow(QMainWindow):
 
         self.tray_icon.setContextMenu(self.tray_menu)
         self.tray_icon.activated.connect(self._tray_activated)
+        self.tray_icon.messageClicked.connect(self._show_from_tray)
         self.tray_icon.show()
 
     def _show_from_tray(self) -> None:
-        self.showNormal()
+        # Restore from minimised without un-maximising a maximised window.
+        if self.isMinimized():
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+        self.show()
         self.raise_()
         self.activateWindow()
 
@@ -380,6 +183,10 @@ class MainWindow(QMainWindow):
             QSystemTrayIcon.ActivationReason.DoubleClick,
         ):
             self._show_from_tray()
+
+    def _hide_tray_icon(self) -> None:
+        if self.tray_icon is not None:
+            self.tray_icon.hide()
 
     def _quit_app(self) -> None:
         if self.worker and self.worker.isRunning():
@@ -393,9 +200,10 @@ class MainWindow(QMainWindow):
                 self.status.setText("Cancelling the queue before quitting…")
                 self.worker.cancel_all()
         else:
-            if hasattr(self, "tray_icon"):
-                self.tray_icon.hide()
+            self._hide_tray_icon()
             QApplication.instance().quit()
+
+    # ----- Layout ------------------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -414,7 +222,6 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self.setStyleSheet(STYLESHEET)
-        self._set_running(False)
 
     def _build_source_panel(self) -> QFrame:
         panel = QFrame()
@@ -434,18 +241,12 @@ class MainWindow(QMainWindow):
         self.queue = DropList()
         self.queue.setObjectName("queue")
         self.queue.setToolTip("Drop folders here or add them with the button below.")
-        self.queue.directories_dropped.connect(self.add_directories)
-        self.queue.remove_requested.connect(self._remove_selected)
-        self.queue.currentRowChanged.connect(self._selection_changed)
-        self.queue.itemSelectionChanged.connect(self._item_selection_changed)
         layout.addWidget(self.queue, 1)
         buttons = QHBoxLayout()
         self.add_button = QPushButton("＋  Add folder")
         self.add_button.setObjectName("sourceButton")
-        self.add_button.clicked.connect(self._choose_folders)
         self.remove_button = QPushButton("Remove source")
         self.remove_button.setObjectName("sourceButton")
-        self.remove_button.clicked.connect(self._remove_selected)
         buttons.addWidget(self.add_button)
         buttons.addWidget(self.remove_button)
         buttons.addStretch()
@@ -468,22 +269,22 @@ class MainWindow(QMainWindow):
         self.nested_mode.addItem("First level only", NestedMode.DIRECT.value)
         self.nested_mode.addItem("Combine all nested folders", NestedMode.FLATTEN.value)
         self.nested_mode.addItem("One video per folder", NestedMode.SEPARATE.value)
-        self.nested_mode.currentIndexChanged.connect(self._mode_changed)
         layout.addWidget(self.nested_mode)
         self.mode_note = QLabel()
         self.mode_note.setObjectName("modeNote")
         self.mode_note.setWordWrap(True)
         layout.addWidget(self.mode_note)
-        self._update_mode_note()
         output_title = QLabel("Video settings")
         output_title.setObjectName("sectionTitle")
         layout.addWidget(output_title)
         layout.addLayout(self._build_settings_form())
-        self.destination_hint = QLabel("Outputs are saved beside their source folders.")
+        self.destination_hint = QLabel()
         self.destination_hint.setWordWrap(True)
         self.destination_hint.setObjectName("destinationHint")
         layout.addWidget(self.destination_hint)
-        layout.addStretch()
+        layout.addSpacing(4)
+        self.preview = PreviewPlayer()
+        layout.addWidget(self.preview, 1)
         scroll = QScrollArea()
         scroll.setObjectName("settingsScroll")
         scroll.setMinimumWidth(430)
@@ -500,14 +301,12 @@ class MainWindow(QMainWindow):
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         self.format = QComboBox()
         self.format.addItems(["mp4", "mov", "webm", "gif"])
-        self.format.currentTextChanged.connect(self._format_changed)
         form.addRow("Format", self.format)
         self.fps = QComboBox()
         self.fps.setEditable(True)
         self.fps.addItems(["6", "12", "24", "30"])
         form.addRow("Frame rate (fps)", self.fps)
         self.auto_size = QCheckBox("Fit the largest frame")
-        self.auto_size.toggled.connect(lambda checked: self.size_input.setEnabled(not checked))
         form.addRow("Canvas", self.auto_size)
         self.size_input = QLineEdit("1920x1080")
         self.size_input.setPlaceholderText("WIDTHxHEIGHT")
@@ -523,9 +322,7 @@ class MainWindow(QMainWindow):
         self.color_swatch.setObjectName("colorSwatch")
         self.background = QLineEdit("black")
         self.background.setPlaceholderText("black or #ffffff")
-        self.background.textChanged.connect(self._update_swatch)
         self.color_button = QPushButton("Choose")
-        self.color_button.clicked.connect(self._choose_color)
         color_row.addWidget(self.color_swatch)
         color_row.addWidget(self.background, 1)
         color_row.addWidget(self.color_button)
@@ -534,9 +331,7 @@ class MainWindow(QMainWindow):
         output_row.setSpacing(8)
         self.output_dir = QLineEdit()
         self.output_dir.setPlaceholderText("Beside each source folder")
-        self.output_dir.textChanged.connect(self._output_changed)
         self.output_button = QPushButton("Browse")
-        self.output_button.clicked.connect(self._choose_output)
         output_row.addWidget(self.output_dir, 1)
         output_row.addWidget(self.output_button)
         form.addRow("Save to", output_row)
@@ -561,11 +356,9 @@ class MainWindow(QMainWindow):
         copy.addWidget(self.status_detail)
         self.reveal_button = QPushButton("Open output")
         self.reveal_button.setToolTip("Open the selected output file with the default application.")
-        self.reveal_button.clicked.connect(self._reveal_output)
         self.reveal_button.setEnabled(False)
         self.reveal_folder_button = QPushButton("Show in folder")
         self.reveal_folder_button.setToolTip("Reveal the selected output file in the file manager.")
-        self.reveal_folder_button.clicked.connect(self._reveal_folder)
         self.reveal_folder_button.setEnabled(False)
         row.addLayout(copy, 1)
         row.addWidget(self.reveal_button)
@@ -578,12 +371,9 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.progress_bar)
         actions = QHBoxLayout()
         self.cancel_current_button = QPushButton("Cancel current")
-        self.cancel_current_button.clicked.connect(self._cancel_current)
         self.cancel_all_button = QPushButton("Abort queue")
-        self.cancel_all_button.clicked.connect(self._cancel_all)
         self.convert_button = QPushButton("Convert")
         self.convert_button.setObjectName("primary")
-        self.convert_button.clicked.connect(self._start)
         actions.addWidget(self.cancel_current_button)
         actions.addWidget(self.cancel_all_button)
         actions.addStretch()
@@ -591,13 +381,53 @@ class MainWindow(QMainWindow):
         layout.addLayout(actions)
         return footer
 
+    def _connect_signals(self) -> None:
+        """Wire signals once every widget exists, so no slot runs against a half-built window."""
+        self.queue.directories_dropped.connect(self.add_directories)
+        self.queue.remove_requested.connect(self._remove_selected)
+        self.queue.currentRowChanged.connect(self._update_selection_buttons)
+        self.queue.itemSelectionChanged.connect(self._item_selection_changed)
+        self.add_button.clicked.connect(self._choose_folders)
+        self.remove_button.clicked.connect(self._remove_selected)
+        self.nested_mode.currentIndexChanged.connect(self._mode_changed)
+        self.format.currentTextChanged.connect(self._output_settings_changed)
+        self.output_dir.textChanged.connect(self._output_settings_changed)
+        self.fps.currentTextChanged.connect(self._fps_changed)
+        self.auto_size.toggled.connect(
+            lambda checked: self.size_input.setEnabled(not checked))
+        self.background.textChanged.connect(self._update_swatch)
+        self.color_button.clicked.connect(self._choose_color)
+        self.output_button.clicked.connect(self._choose_output)
+        self.reveal_button.clicked.connect(self._reveal_output)
+        self.reveal_folder_button.clicked.connect(self._reveal_folder)
+        self.cancel_current_button.clicked.connect(self._cancel_current)
+        self.cancel_all_button.clicked.connect(self._cancel_all)
+        self.convert_button.clicked.connect(self._start)
+        for signal in (
+            self.format.currentTextChanged, self.fps.currentTextChanged,
+            self.auto_size.toggled, self.size_input.textChanged,
+            self.background.textChanged, self.image_fit.currentIndexChanged,
+        ):
+            signal.connect(self._refresh_preview_settings)
+        self._planner.finished.connect(self._plan_ready)
+        self._thumbnailer.finished.connect(self._thumbnail_ready)
+        for signal in (
+            self.format.currentTextChanged, self.fps.currentTextChanged,
+            self.auto_size.toggled, self.size_input.textChanged,
+            self.background.textChanged, self.nested_mode.currentIndexChanged,
+            self.image_fit.currentIndexChanged,
+        ):
+            signal.connect(self._save_preferences)
+
     def _set_status_detail(self, text: str) -> None:
         single_line = " ".join(text.splitlines()).strip()
         self.status_detail.setText(single_line)
         self.status_detail.setToolTip(text if text else "")
 
-    def _load_preferences(self) -> None:
-        saved = preferences.read_desktop(self._pref_errors.append)
+    # ----- Preferences -------------------------------------------------------
+
+    def _load_preferences(self, report) -> None:
+        saved = preferences.read_desktop(report)
         self._last_valid_size = saved.size
         self._last_saved_prefs = saved
         self.format.setCurrentText(saved.format)
@@ -612,15 +442,6 @@ class MainWindow(QMainWindow):
         self.image_fit.setCurrentIndex(max(fit_index, 0))
         self._update_mode_note()
         self._update_swatch(saved.background)
-
-    def _connect_preferences_signals(self) -> None:
-        self.format.currentTextChanged.connect(self._save_preferences)
-        self.fps.currentTextChanged.connect(self._save_preferences)
-        self.auto_size.toggled.connect(self._save_preferences)
-        self.size_input.textChanged.connect(self._save_preferences)
-        self.background.textChanged.connect(self._save_preferences)
-        self.nested_mode.currentIndexChanged.connect(self._save_preferences)
-        self.image_fit.currentIndexChanged.connect(self._save_preferences)
 
     def _build_valid_preferences(self) -> preferences.DesktopPreferences | None:
         try:
@@ -663,25 +484,38 @@ class MainWindow(QMainWindow):
         if not warnings:
             self._last_saved_prefs = saved
 
+    def _current_fps(self) -> float | None:
+        try:
+            return preferences.validate_fps(self.fps.currentText().strip())
+        except ValueError:
+            return None
+
+    def _fps_changed(self, _text: str) -> None:
+        """Refresh each row's playing time; finished results stay as they are."""
+        for index, _item, _row in self._rows():
+            self._update_row(index)
+
     def _current_mode(self) -> NestedMode:
         value = self.nested_mode.currentData()
         return NestedMode(value) if value is not None else NestedMode.DIRECT
 
+    # ----- Sources and planning ----------------------------------------------
+
     def add_directories(self, paths: list[str]) -> None:
         if self.worker is not None:
             return
+        errors: list[str] = []
         existing = {os.path.normcase(str(path)) for path in self.sources}
         for raw in paths:
             path = Path(raw).resolve()
             key = os.path.normcase(str(path))
             if not path.is_dir():
-                self._startup_errors.append(f"Not a folder: {path}")
+                errors.append(f"Not a folder: {path}")
             elif key not in existing:
                 self.sources.append(path)
                 existing.add(key)
         self._rebuild_jobs()
-        if self._startup_errors:
-            errors, self._startup_errors = self._startup_errors, []
+        if errors:
             QTimer.singleShot(0, lambda: QMessageBox.warning(
                 self, "Some folders were not added", "\n".join(errors)))
 
@@ -707,145 +541,217 @@ class MainWindow(QMainWindow):
 
     def _mode_changed(self, _index: int) -> None:
         self._update_mode_note()
-        if hasattr(self, "queue") and self.worker is None:
+        if self.worker is None:
             self._rebuild_jobs()
 
+    def _apply_suggested_mode(self, value: str) -> None:
+        if self.worker is None:
+            self.nested_mode.setCurrentIndex(self.nested_mode.findData(value))
+
     def _update_mode_note(self) -> None:
-        notes = {
-            NestedMode.DIRECT: "Use images directly inside each selected folder.",
-            NestedMode.FLATTEN: "Combine images from all nested folders into one video.",
-            NestedMode.SEPARATE: "Create one video for every folder that contains images.",
-        }
-        if hasattr(self, "mode_note"):
-            self.mode_note.setText(notes[self._current_mode()])
+        self.mode_note.setText(MODE_NOTES[self._current_mode()])
 
-    def _format_changed(self, _format: str) -> None:
-        if hasattr(self, "queue") and self.worker is None:
+    def _output_settings_changed(self, _value: str) -> None:
+        if self.worker is None:
             self._refresh_job_labels()
 
-    def _output_changed(self, _value: str) -> None:
-        if hasattr(self, "queue") and self.worker is None:
-            self._refresh_job_labels()
+    def _clear_results(self) -> None:
+        self.outputs.clear()
+        self._statuses.clear()
+        self._warnings.clear()
+        self._messages.clear()
+        self._last_error = ""
 
     def _rebuild_jobs(self) -> None:
-        try:
-            self.jobs = plan_collections(self.sources, self._current_mode())
-        except (ConversionError, OSError) as exc:
-            QMessageBox.warning(self, "Could not inspect folders", str(exc))
+        """Re-plan the queue from the selected folders, scanning them off the GUI thread."""
+        self._plan_generation += 1
+        self._clear_results()
+        if not self.sources:
+            self._scanning = False
             self.jobs = []
-        self.outputs.clear()
-        self._last_error = ""
+            self._render_jobs()
+            return
+        self._scanning = True
+        self.queue.set_placeholder("Scanning folders…")
+        self.job_summary.setText("Σ  …")
+        self._update_ready_state()
+        self._planner.submit(self._plan_generation, plan_collections,
+                             list(self.sources), self._current_mode())
+
+    def _plan_ready(self, generation: int, jobs, error) -> None:
+        if generation != self._plan_generation:
+            return  # Superseded by a newer scan.
+        self._scanning = False
+        self.queue.set_placeholder(DROP_HINT)
+        if error is not None:
+            QMessageBox.warning(self, "Could not inspect folders", str(error))
+            jobs = []
+        self.jobs = list(jobs)
         self._render_jobs()
 
-    def _cached_thumbnail(self, path: Path) -> QPixmap:
-        try:
-            stat = path.stat()
-            key = (path, stat.st_mtime_ns, stat.st_size)
-        except OSError:
-            return QPixmap()
-        cached = self._thumbnail_cache.get(key)
-        if cached is not None:
-            return cached
-        pixmap = _load_thumbnail_pixmap(path)
-        self._thumbnail_cache[key] = pixmap
-        return pixmap
+    def _valid_count(self) -> int:
+        return sum(1 for job in self.jobs if job.frame_count)
 
-    def _job_row_text(self, index: int, job: PlannedCollection, fmt: str,
-                      status: str | None = None, output_name: str | None = None) -> str:
+    # ----- Output names ------------------------------------------------------
+
+    def _output_root(self) -> Path | None:
+        text = self.output_dir.text().strip()
+        return Path(text).resolve() if text else None
+
+    def _job_output(self, job: PlannedCollection, fmt: str,
+                    output_root: Path | None) -> Path:
+        if output_root is not None:
+            return output_root / f"{job.output_stem}.{fmt}"
+        return job.input_dir.parent / f"{job.input_dir.name}.{fmt}"
+
+    def _refresh_output_plan(self) -> None:
+        """Predict each output's final name, including numbered names that avoid clashes."""
+        fmt = self.format.currentText()
+        root = self._output_root()
+        requested = [self._job_output(job, fmt, root) for job in self.jobs]
+        valid = [path for path, job in zip(requested, self.jobs) if job.frame_count]
+        predicted = iter(predict_outputs(valid))
+        plan: list[tuple[Path, str]] = []
+        for path, job in zip(requested, self.jobs):
+            if not job.frame_count:
+                plan.append((path, ""))
+                continue
+            final = next(predicted)
+            if final == path:
+                plan.append((final, ""))
+            elif path.exists():
+                plan.append((final, f"{path.name} exists"))
+            else:
+                plan.append((final, f"{path.name} is used by another output"))
+        self._output_plan = plan
+
+    # ----- Queue rows --------------------------------------------------------
+
+    def _rows(self):
+        for index in range(min(self.queue.count(), len(self.jobs))):
+            item = self.queue.item(index)
+            row = self.queue.itemWidget(item)
+            # Rows have no widget while the list is being cleared or rebuilt.
+            if row is not None:
+                yield index, item, row
+
+    def _row_text(self, index: int) -> tuple[str, str]:
+        """Return the row's text and its style state ("normal", "empty", or "warning")."""
+        job = self.jobs[index]
+        planned, note = self._output_plan[index]
+        output = self.outputs.get(index)
+        warnings = self._warnings.get(index, ())
+        status = self._statuses.get(index)
+        state = "normal"
         if job.frame_count:
-            count_text = f"{job.frame_count} image frame{'s' if job.frame_count != 1 else ''}"
+            count_text = _plural(job.frame_count, "image frame")
+            fps = self._current_fps()
+            if fps is not None:
+                count_text += f" · {_duration_text(job.frame_count, fps)}"
             detail = f"{status}    {count_text}" if status else count_text
         else:
             detail = "No image frames found"
-        target = output_name or self._preview_output_name(job, fmt)
-        return f"{index + 1:02d}   {job.label}\n{detail}    →  {target}"
+            state = "empty"
+        line = f"{detail}    →  {(output or planned).name}"
+        if output is None and note:
+            line += f"  ({note})"
+            state = "warning"
+        if warnings:
+            line += f"    ⚠ {_plural(len(warnings), 'warning')}"
+            state = "warning"
+        return f"{index + 1:02d}   {job.label}\n{line}", state
+
+    def _row_tooltip(self, index: int) -> str:
+        lines = [str(self.jobs[index].input_dir)]
+        planned, note = self._output_plan[index]
+        if index in self.outputs:
+            lines.append(f"Saved: {self.outputs[index]}")
+        elif note:
+            lines.append(f"Will be saved as {planned.name} because {note}.")
+        lines += [f"Warning: {warning}" for warning in self._warnings.get(index, ())]
+        if index in self._messages:
+            lines.append(self._messages[index])
+        return "\n".join(lines)
+
+    def _update_row(self, index: int) -> None:
+        item = self.queue.item(index)
+        row = self.queue.itemWidget(item) if item is not None else None
+        if row is None:
+            return
+        text, state = self._row_text(index)
+        row.set_text(text, state)
+        item.setToolTip(self._row_tooltip(index))
 
     def _refresh_job_labels(self) -> None:
         """Update queue output names in-place without reloading thumbnails."""
-        self.outputs.clear()
-        self._last_error = ""
-        fmt = self.format.currentText() if hasattr(self, "format") else "mp4"
-        for index, job in enumerate(self.jobs):
-            item = self.queue.item(index)
-            if item is None:
-                continue
-            item.setToolTip(str(job.input_dir))
-            new_text = self._job_row_text(index, job, fmt)
-            widget = self.queue.itemWidget(item)
-            label = widget.findChild(QLabel, "jobLabel") if widget is not None else None
-            if label is not None:
-                label.setText(new_text)
-            else:
-                item.setText(new_text)
+        self._clear_results()
+        self._refresh_output_plan()
+        for index, _item, _row in self._rows():
+            self._update_row(index)
         self._refresh_destinations()
         self._update_ready_state()
         self._update_selection_buttons()
 
     def _render_jobs(self) -> None:
         self.queue.clear()
-        fmt = self.format.currentText() if hasattr(self, "format") else "mp4"
-        valid = 0
+        self._thumbnail_generation += 1
+        self._thumbnailer.clear()
+        self._pending_thumbnails = {}
+        self._refresh_output_plan()
         for index, job in enumerate(self.jobs):
-            if job.frame_count:
-                valid += 1
             item = QListWidgetItem()
-            item.setToolTip(str(job.input_dir))
-
-            widget = QWidget()
-            widget.setAutoFillBackground(False)
-            layout = QVBoxLayout(widget)
-            layout.setContentsMargins(6, 4, 6, 4)
-            layout.setSpacing(6)
-
-            text_label = QLabel(self._job_row_text(index, job, fmt))
-            text_label.setObjectName("jobLabel")
-            if not job.frame_count:
-                text_label.setStyleSheet("color: #d8a65b;")
-            layout.addWidget(text_label)
-
-            if job.frame_count > 0:
-                scroll_area = QScrollArea()
-                scroll_area.setObjectName("previewScroll")
-                scroll_area.setWidgetResizable(True)
-                scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-                scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-                scroll_area.setFrameShape(QFrame.Shape.NoFrame)
-                scroll_area.setFixedHeight(64)
-                scroll_area.viewport().setAutoFillBackground(False)
-
-                scroll_widget = QWidget()
-                scroll_widget.setObjectName("previewStrip")
-                scroll_widget.setAutoFillBackground(False)
-                scroll_layout = QHBoxLayout(scroll_widget)
-                scroll_layout.setContentsMargins(0, 0, 0, 0)
-                scroll_layout.setSpacing(5)
-
-                for p in job.paths[:10]:
-                    pixmap = self._cached_thumbnail(p)
-                    if not pixmap.isNull():
-                        img_label = QLabel()
-                        img_label.setPixmap(pixmap)
-                        scroll_layout.addWidget(img_label)
-
-                if job.frame_count > 10:
-                    limit_label = QLabel(f"... and {job.frame_count - 10} more (max 10 previews)")
-                    limit_label.setObjectName("limitLabel")
-                    limit_label.setStyleSheet("color: gray; font-size: 11px;")
-                    scroll_layout.addWidget(limit_label)
-
-                scroll_layout.addStretch()
-                scroll_area.setWidget(scroll_widget)
-                layout.addWidget(scroll_area)
-
-            row_height = max(widget.sizeHint().height() + 14, 118 if job.frame_count > 0 else 56)
-            item.setSizeHint(QSize(0, row_height))
+            row = JobRow(job, MAX_PREVIEWS)
+            row.mode_suggested.connect(self._apply_suggested_mode)
+            for label, path in zip(row.thumbnails, job.paths):
+                self._request_thumbnail(label, path)
             self.queue.addItem(item)
-            self.queue.setItemWidget(item, widget)
-        self.job_summary.setText(f"Σ  {valid} output{'s' if valid != 1 else ''}")
+            self.queue.setItemWidget(item, row)
+            self._update_row(index)  # Fill in the text first so the height accounts for it.
+            row_height = max(row.sizeHint().height() + 14, 118 if job.frame_count else 56)
+            item.setSizeHint(QSize(0, row_height))
+        self.job_summary.setText(f"Σ  {_plural(self._valid_count(), 'output')}")
         self._refresh_destinations()
         self._update_ready_state()
         self._update_selection_buttons()
-        self._update_queue_selection_colors()
+        self._update_selected_rows()
+        self._refresh_preview_job()
+
+    # ----- Thumbnails --------------------------------------------------------
+
+    def _request_thumbnail(self, label: QLabel, path: Path) -> None:
+        try:
+            stat = path.stat()
+        except OSError:
+            label.hide()
+            return
+        key = (path, stat.st_mtime_ns, stat.st_size)
+        cached = self._thumbnail_cache.get(key)
+        if cached is not None:
+            self._thumbnail_cache.move_to_end(key)
+            JobRow.show_thumbnail(label, cached)
+            return
+        waiting = self._pending_thumbnails.setdefault(key, [])
+        waiting.append(label)
+        if len(waiting) == 1:
+            self._thumbnailer.submit((self._thumbnail_generation, key),
+                                     load_thumbnail_image, path)
+
+    def _thumbnail_ready(self, tag, image: QImage | None, error) -> None:
+        generation, key = tag
+        if error is None and image is not None and not image.isNull():
+            pixmap = QPixmap.fromImage(image)
+        else:
+            pixmap = QPixmap()
+        self._thumbnail_cache[key] = pixmap
+        self._thumbnail_cache.move_to_end(key)
+        while len(self._thumbnail_cache) > THUMBNAIL_CACHE_LIMIT:
+            self._thumbnail_cache.popitem(last=False)
+        if generation != self._thumbnail_generation:
+            return  # The rows that asked for it have been rebuilt.
+        for label in self._pending_thumbnails.pop(key, []):
+            JobRow.show_thumbnail(label, pixmap)
+
+    # ----- Settings ----------------------------------------------------------
 
     def _choose_color(self) -> None:
         initial = QColor(self.background.text())
@@ -879,19 +785,9 @@ class MainWindow(QMainWindow):
         image_fit = self.image_fit.currentData()
         return fps, size, background, image_fit
 
-    def _job_output(self, job: PlannedCollection, fmt: str,
-                    output_root: Path | None) -> Path:
-        if output_root is not None:
-            return output_root / f"{job.output_stem}.{fmt}"
-        return job.input_dir.parent / f"{job.input_dir.name}.{fmt}"
-
-    def _preview_output_name(self, job: PlannedCollection, fmt: str) -> str:
-        stem = job.output_stem if self.output_dir.text().strip() else job.input_dir.name
-        return f"{stem}.{fmt}"
-
     def _requests(self) -> list[ConversionRequest]:
         fps, size, background, image_fit = self._settings()
-        output_root = Path(self.output_dir.text()).resolve() if self.output_dir.text().strip() else None
+        output_root = self._output_root()
         if output_root is not None and not output_root.is_dir():
             raise ValueError("The selected output folder does not exist.")
         fmt = self.format.currentText()
@@ -903,7 +799,11 @@ class MainWindow(QMainWindow):
             for job in self.jobs if job.frame_count
         ]
 
+    # ----- Conversion --------------------------------------------------------
+
     def _start(self) -> None:
+        if self.worker is not None or self._scanning:
+            return
         try:
             requests = self._requests()
         except (ValueError, OSError) as exc:
@@ -917,13 +817,15 @@ class MainWindow(QMainWindow):
             preferences.save_desktop(saved, warnings.append)
             if not warnings:
                 self._last_saved_prefs = saved
-        self.outputs.clear()
-        self._last_error = ""
-        self._update_reveal_buttons()
-        for index, job in enumerate(self.jobs):
-            if job.frame_count:
-                self._set_item_status(index, "Queued")
+        self._clear_results()
+        # Files may have appeared since the plan was shown; name outputs from the disk as it is now.
+        self._refresh_output_plan()
         job_indices = [index for index, job in enumerate(self.jobs) if job.frame_count]
+        for index in job_indices:
+            self._statuses[index] = "Queued"
+        for index, _item, _row in self._rows():
+            self._update_row(index)
+        self._update_reveal_buttons()
         self.worker = ConversionWorker(requests, job_indices)
         self.worker.job_started.connect(self._job_started)
         self.worker.progress.connect(self._job_progress)
@@ -936,9 +838,9 @@ class MainWindow(QMainWindow):
 
     def _job_started(self, index: int) -> None:
         self.queue.setCurrentRow(index)
-        self._set_item_status(index, "Encoding")
-        output_name = self._preview_output_name(self.jobs[index], self.format.currentText())
-        self.status.setText(f"Creating {output_name}")
+        self._statuses[index] = "Encoding"
+        self._update_row(index)
+        self.status.setText(f"Creating {self._output_plan[index][0].name}")
         self._set_status_detail("")
         self.progress_bar.setRange(0, 0)
 
@@ -950,26 +852,26 @@ class MainWindow(QMainWindow):
         else:
             self.progress_bar.setRange(0, 0)
 
-    def _job_finished(self, index: int, state: str, details: str) -> None:
-        labels = {"complete": "Complete", "failed": "Failed", "cancelled": "Cancelled"}
-        item = self.queue.item(index)
-        if item is not None:
-            item.setToolTip(details)
-        if state == "complete":
-            output = Path(details.splitlines()[-1])
-            self.outputs[index] = output
-            self._set_item_status(index, labels[state], output.name)
-            self._set_status_detail(f"Saved {output.name}")
-        elif state == "failed":
-            self._set_item_status(index, labels[state])
-            self._last_error = details
-            self.status.setText("One output could not be created")
-            self._set_status_detail(details)
+    def _job_finished(self, index: int, outcome: JobOutcome) -> None:
+        self._statuses[index] = STATUS_LABELS[outcome.state]
+        if outcome.state is JobState.COMPLETE:
+            self.outputs[index] = outcome.output
+            self._warnings[index] = outcome.warnings
+            detail = f"Saved {outcome.output.name}"
+            if outcome.warnings:
+                detail += f" with {_plural(len(outcome.warnings), 'warning')}: " + " ".join(
+                    outcome.warnings)
+            self._set_status_detail(detail)
         else:
-            self._set_item_status(index, labels[state])
+            self._messages[index] = outcome.message
+            if outcome.state is JobState.FAILED:
+                self._last_error = outcome.message
+                self.status.setText("One output could not be created")
+                self._set_status_detail(outcome.message)
+        self._update_row(index)
         self._update_reveal_buttons()
         self.progress_bar.setRange(0, 100)
-        self.progress_bar.setValue(100 if state == "complete" else 0)
+        self.progress_bar.setValue(100 if outcome.state is JobState.COMPLETE else 0)
 
     def _queue_finished(self) -> None:
         worker, self.worker = self.worker, None
@@ -977,44 +879,61 @@ class MainWindow(QMainWindow):
             worker.deleteLater()
         self._set_running(False, update_status=False)
         complete = len(self.outputs)
-        requested = len([job for job in self.jobs if job.frame_count])
-        self.status.setText(
-            f"Created {complete} of {requested} output{'s' if requested != 1 else ''}."
-        )
+        requested = self._valid_count()
+        self.status.setText(f"Created {complete} of {_plural(requested, 'output')}.")
         if complete > 0:
+            notes = []
             if self._last_error:
-                self._set_status_detail(
-                    f"Some outputs failed ({self._last_error}). "
-                    "Select a completed item to open it or show its folder."
-                )
-            else:
-                self._set_status_detail("Select a completed item to open it or show its folder.")
+                notes.append(f"Some outputs failed ({self._last_error}).")
+            warned = sum(1 for index in self.outputs if self._warnings.get(index))
+            if warned:
+                notes.append(f"{_plural(warned, 'output')} finished with warnings; "
+                             "hover a row to read them.")
+            notes.append("Select a completed item to open it or show its folder.")
+            self._set_status_detail(" ".join(notes))
         elif self._last_error:
             self._set_status_detail(self._last_error)
         else:
             self._set_status_detail("Conversion cancelled.")
         self._update_selection_buttons()
         if self._quit_when_done:
-            if hasattr(self, "tray_icon"):
-                self.tray_icon.hide()
+            self._hide_tray_icon()
             QTimer.singleShot(0, QApplication.instance().quit)
-        elif self._close_when_done:
+            return
+        if self._close_when_done:
             QTimer.singleShot(0, self.close)
+            return
+        self._notify_queue_finished(complete, requested)
+        if self._deferred_paths:
+            paths, self._deferred_paths = self._deferred_paths, []
+            self.add_directories(paths)
 
-    def _set_item_status(self, index: int, status: str,
-                         output_name: str | None = None) -> None:
-        job = self.jobs[index]
-        fmt = self.format.currentText()
-        new_text = self._job_row_text(index, job, fmt, status=status, output_name=output_name)
-        item = self.queue.item(index)
-        if item is None:
+    def _notify_queue_finished(self, complete: int, requested: int) -> None:
+        """Tell the user a queue finished when the window is out of sight."""
+        if self.tray_icon is None or not self.tray_icon.isVisible():
             return
-        widget = self.queue.itemWidget(item)
-        label = widget.findChild(QLabel, "jobLabel") if widget is not None else None
-        if label is not None:
-            label.setText(new_text)
+        if self.isVisible() and not self.isMinimized():
             return
-        item.setText(new_text)
+        if complete == requested:
+            title = "Conversion complete"
+            icon = QSystemTrayIcon.MessageIcon.Information
+            if complete == 1:
+                message = f"Created {next(iter(self.outputs.values())).name}."
+            else:
+                message = f"Created {_plural(complete, 'output')}."
+        elif complete:
+            title = "Conversion finished with errors"
+            icon = QSystemTrayIcon.MessageIcon.Warning
+            message = f"Created {complete} of {_plural(requested, 'output')}."
+        elif self._last_error:
+            title = "Conversion failed"
+            icon = QSystemTrayIcon.MessageIcon.Critical
+            message = self._last_error
+        else:
+            title, icon, message = (
+                "Conversion cancelled", QSystemTrayIcon.MessageIcon.Information,
+                "No outputs were created.")
+        self.tray_icon.showMessage(title, message, icon, 5000)
 
     def _set_running(self, running: bool, *, update_status: bool = True) -> None:
         for widget in (
@@ -1025,7 +944,12 @@ class MainWindow(QMainWindow):
             widget.setEnabled(not running)
         if not running:
             self.size_input.setEnabled(not self.auto_size.isChecked())
+        for _index, _item, row in self._rows():
+            row.set_actions_enabled(not running)
         self.queue.setAcceptDrops(not running)
+        self.preview.set_suspended(running)
+        if not running:
+            self._refresh_preview_job()
         self.cancel_current_button.setVisible(running)
         self.cancel_all_button.setVisible(running)
         self._update_ready_state(update_status=update_status)
@@ -1034,25 +958,30 @@ class MainWindow(QMainWindow):
     def _update_ready_state(self, *, update_status: bool = True) -> None:
         if self.worker is not None:
             return
-        valid = len([job for job in self.jobs if job.frame_count])
-        self.convert_button.setEnabled(valid > 0)
-        self.remove_button.setEnabled(bool(self.queue.selectedItems()))
-        fmt = self.format.currentText() if hasattr(self, "format") else "mp4"
-        noun = "GIF" if fmt == "gif" else "video"
+        valid = self._valid_count()
+        self.convert_button.setEnabled(valid > 0 and not self._scanning)
+        noun = "GIF" if self.format.currentText() == "gif" else "video"
         self.convert_button.setText(
             f"Create {noun}" if valid == 1 else f"Create {valid} {noun}s"
         )
         if not update_status:
             return
-        if valid:
-            self.status.setText(f"{valid} output{'s' if valid != 1 else ''} ready to create.")
-            self._set_status_detail("")
+        detail = ""
+        if self._scanning:
+            status = "Scanning folders…"
+        elif valid:
+            status = f"{_plural(valid, 'output')} ready to create."
+        elif any(job.nested_collections for job in self.jobs):
+            status = "No images directly inside the selected folders."
+            detail = "Their subfolders contain images: choose how to use them in the queue."
         elif self.sources:
-            self.status.setText("No image files found with this nested-folder setting.")
-            self._set_status_detail("")
+            status = "No image files found with this nested-folder setting."
         else:
-            self.status.setText("Add a folder containing image files.")
-            self._set_status_detail("")
+            status = "Add a folder containing image files."
+        self.status.setText(status)
+        self._set_status_detail(detail)
+
+    # ----- Selection and reveal ----------------------------------------------
 
     def _selected_output(self) -> Path | None:
         selected = self.queue.selectedItems()
@@ -1074,50 +1003,72 @@ class MainWindow(QMainWindow):
         self.reveal_button.setEnabled(has_output)
         self.reveal_folder_button.setEnabled(has_output)
 
-    def _update_selection_buttons(self) -> None:
+    def _update_selection_buttons(self, *_args) -> None:
         self.remove_button.setEnabled(self.worker is None and bool(self.queue.selectedItems()))
         self._update_reveal_buttons()
 
-    def _selection_changed(self, _row: int) -> None:
-        self._update_selection_buttons()
-
     def _item_selection_changed(self) -> None:
         self._update_selection_buttons()
-        self._update_queue_selection_colors()
+        self._update_selected_rows()
+        self._refresh_preview_job()
 
-    def _update_queue_selection_colors(self) -> None:
-        for i in range(self.queue.count()):
-            item = self.queue.item(i)
-            widget = self.queue.itemWidget(item)
-            if widget is not None and i < len(self.jobs):
-                job = self.jobs[i]
-                is_sel = item.isSelected()
+    # ----- Preview -----------------------------------------------------------
 
-                text_label = widget.findChild(QLabel, "jobLabel")
-                if text_label is not None:
-                    if is_sel:
-                        text_label.setStyleSheet("color: #090B0E;")
-                    else:
-                        text_label.setStyleSheet("color: #d8a65b;" if not job.frame_count else "")
+    def _refresh_preview_job(self) -> None:
+        """Preview the current row, or the first row with frames when none is selected."""
+        if self.worker is not None:
+            return  # Rows are selected as they encode; keep the preview still meanwhile.
+        current = self.queue.currentItem()
+        index = self.queue.row(current) if current is not None and current.isSelected() else -1
+        if not 0 <= index < len(self.jobs):
+            index = next((i for i, job in enumerate(self.jobs) if job.frame_count), -1)
+        if index < 0:
+            self.preview.set_collection("", ())
+        else:
+            job = self.jobs[index]
+            self.preview.set_collection(job.label, job.paths)
 
-                limit_label = widget.findChild(QLabel, "limitLabel")
-                if limit_label is not None:
-                    if is_sel:
-                        limit_label.setStyleSheet("color: #4A535D; font-size: 11px;")
-                    else:
-                        limit_label.setStyleSheet("color: gray; font-size: 11px;")
+    def _refresh_preview_settings(self, *_args) -> None:
+        self.preview.set_fps(self._current_fps())
+        size = None
+        if not self.auto_size.isChecked():
+            for text in (self.size_input.text().strip(), self._last_valid_size):
+                try:
+                    size = parse_size(text)
+                    break
+                except ValueError:
+                    continue
+        try:
+            background = parse_background(self.background.text().strip())
+        except ValueError:
+            background = self.preview.view.settings.background
+        self.preview.set_render(RenderSettings(
+            size=size, background=background, image_fit=self.image_fit.currentData(),
+            video=self.format.currentText() != "gif",
+        ))
 
-    def _refresh_destinations(self, _value: str | None = None) -> None:
-        if not hasattr(self, "destination_hint"):
-            return
-        valid = len([job for job in self.jobs if job.frame_count])
+    def _update_selected_rows(self) -> None:
+        for _index, item, row in self._rows():
+            row.set_selected(item.isSelected())
+
+    def _refresh_destinations(self) -> None:
+        valid = self._valid_count()
         if self.output_dir.text().strip():
-            text = f"All {valid or ''} outputs will be saved in the selected folder."
+            if valid > 1:
+                text = f"All {valid} outputs will be saved in the selected folder."
+            elif valid == 1:
+                text = "The output will be saved in the selected folder."
+            else:
+                text = "Outputs will be saved in the selected folder."
         elif self._current_mode() == NestedMode.SEPARATE:
             text = "Each output will be saved beside the folder that contains its image frames."
         else:
             text = "Each output will be saved beside its selected source folder."
-        self.destination_hint.setText(text.replace("All  outputs", "Outputs"))
+        renamed = sum(1 for _path, note in self._output_plan if note)
+        if renamed:
+            text += (f"\n{_plural(renamed, 'output')} will get a numbered name "
+                     "to avoid replacing another file.")
+        self.destination_hint.setText(text)
 
     def _reveal_output(self) -> None:
         output = self._selected_output()
@@ -1144,13 +1095,35 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            if not _reveal_in_file_manager(output):
+            if not reveal_in_file_manager(output):
                 QMessageBox.warning(
                     self, "Could not show folder",
                     f"Could not open the folder for:\n{output}",
                 )
         except OSError as exc:
             QMessageBox.warning(self, "Could not show folder", str(exc))
+
+    def shutdown_background_work(self) -> None:
+        """Finish folder scans, thumbnails, and preview decoding before the app quits."""
+        self.preview.shutdown()
+        self._planner.shutdown()
+        self._thumbnailer.shutdown()
+
+    # ----- Launches forwarded from another process ---------------------------
+
+    def receive_launch(self, paths: list[str], show: bool = True) -> None:
+        """Handle folders from a later launch (Send to, Start menu) of IC2V."""
+        if show:
+            self._show_from_tray()
+        if not paths:
+            return
+        if self.worker is not None:
+            self._deferred_paths.extend(paths)
+            self._set_status_detail(
+                f"{_plural(len(self._deferred_paths), 'folder')} will be added when "
+                "the current queue finishes.")
+            return
+        self.add_directories(paths)
 
     def _cancel_current(self) -> None:
         if self.worker:
@@ -1167,7 +1140,7 @@ class MainWindow(QMainWindow):
             event.accept()
             return
 
-        if hasattr(self, "tray_icon") and self.tray_icon.isVisible():
+        if self.tray_icon is not None and self.tray_icon.isVisible():
             self.hide()
             if not self._tray_notified:
                 self._tray_notified = True
@@ -1192,63 +1165,6 @@ class MainWindow(QMainWindow):
             event.ignore()
             return
         event.accept()
-
-
-STYLESHEET = """
-QWidget#appRoot { background: #090B0E; color: #F5F7FA; font-family: "Segoe UI Variable", "Segoe UI"; font-size: 10pt; }
-QLabel, QCheckBox { background: transparent; }
-QLabel#modeNote { color: #AEB7C2; font-size: 8.5pt; padding-bottom: 4px; }
-QLabel#sectionTitle { color: #FFFFFF; font-size: 12pt; font-weight: 650; margin-top: 2px; }
-QFrame#sourcePanel { background: #0E1115; border: 1px solid #65717D; border-radius: 0; }
-QFrame#sourcePanel QLabel#sourceTitle { color: #FFFFFF; font-size: 13pt; font-weight: 650; }
-QLabel#jobSummary { background: #080A0D; color: #FFFFFF; border: 1px solid #65717D; border-radius: 0; padding: 4px 8px; font-family: "Cascadia Mono", "Consolas"; font-size: 8.5pt; }
-QFrame#settingsPanel { background: #15191E; color: #F5F7FA; border: 1px solid #65717D; border-radius: 0; }
-QScrollArea#settingsScroll { background: transparent; border: 0; }
-QScrollArea#settingsScroll > QWidget > QWidget { background: transparent; }
-QScrollArea#previewScroll, QScrollArea#previewScroll > QWidget, QWidget#previewStrip { background: transparent; border: 0; }
-QListWidget#queue { background: #080A0D; color: #F5F7FA; border: 1px solid #65717D; border-radius: 0; outline: none; padding: 4px; font-family: "Cascadia Mono", "Consolas"; font-size: 9pt; }
-QListWidget#queue::item { border-bottom: 1px solid #363D45; padding: 6px 8px; }
-QListWidget#queue::item:selected { background: #F5F7FA; color: #090B0E; }
-QLineEdit, QComboBox { background: #080A0D; color: #F5F7FA; border: 1px solid #919CA8; border-radius: 0; padding: 6px 8px; min-height: 18px; selection-background-color: #F5F7FA; selection-color: #090B0E; font-family: "Cascadia Mono", "Consolas"; }
-QLineEdit:focus, QComboBox:focus { border: 2px solid #FFFFFF; padding: 5px 7px; }
-QLineEdit:disabled, QComboBox:disabled { background: #22282F; color: #7F8994; border-color: #4A535D; }
-QComboBox::drop-down { background: #15191E; border: 0; border-left: 1px solid #65717D; border-radius: 0; width: 28px; }
-QComboBox QAbstractItemView { background: #080A0D; color: #F5F7FA; border: 1px solid #F5F7FA; border-radius: 0; outline: 0; selection-background-color: #F5F7FA; selection-color: #090B0E; }
-QComboBox QAbstractItemView::item { color: #F5F7FA; background: #080A0D; min-height: 28px; padding: 3px 8px; }
-QComboBox QAbstractItemView::item:selected { color: #090B0E; background: #F5F7FA; }
-QCheckBox { color: #F5F7FA; spacing: 8px; }
-QCheckBox::indicator { width: 14px; height: 14px; background: #080A0D; border: 1px solid #919CA8; border-radius: 0; }
-QCheckBox::indicator:checked { background: #F5F7FA; border-color: #FFFFFF; }
-QCheckBox::indicator:disabled { background: #22282F; border-color: #4A535D; }
-QLabel#colorSwatch { min-width: 28px; max-width: 28px; min-height: 28px; max-height: 28px; }
-QLabel#destinationHint { background: #0E1115; color: #C8CFD7; border: 1px solid #4A535D; border-radius: 0; padding: 8px 10px; font-family: "Cascadia Mono", "Consolas"; font-size: 8.5pt; }
-QPushButton { background: #15191E; color: #F5F7FA; border: 1px solid #919CA8; border-radius: 0; padding: 7px 13px; }
-QPushButton:hover { background: #2A3139; border-color: #FFFFFF; }
-QPushButton:focus { border: 2px solid #FFFFFF; padding: 6px 12px; }
-QPushButton:disabled { background: #22282F; color: #7F8994; border-color: #4A535D; }
-QPushButton#sourceButton { background: #15191E; color: #F5F7FA; border-color: #65717D; font-family: "Cascadia Mono", "Consolas"; font-size: 8.5pt; }
-QPushButton#sourceButton:hover { background: #2A3139; border-color: #FFFFFF; }
-QPushButton#primary { background: #F5F7FA; color: #090B0E; border-color: #FFFFFF; border-radius: 0; font-weight: 650; padding: 10px 20px; min-width: 142px; }
-QPushButton#primary:hover { background: #DDE3E9; }
-QPushButton#primary:disabled { background: #343B43; color: #7F8994; border-color: #4A535D; }
-QFrame#footer { background: #15191E; border: 1px solid #65717D; border-radius: 0; }
-QLabel#status { color: #FFFFFF; font-weight: 650; }
-QLabel#statusDetail { color: #AEB7C2; font-family: "Cascadia Mono", "Consolas"; font-size: 8.5pt; }
-QProgressBar { background: #343B43; border: 0; border-radius: 0; min-height: 5px; max-height: 5px; }
-QProgressBar::chunk { background: #F5F7FA; border-radius: 0; }
-QSplitter::handle { width: 12px; background: transparent; }
-QScrollBar:vertical { background: transparent; width: 8px; margin: 4px 0; }
-QScrollBar::handle:vertical { background: #65717D; border-radius: 0; min-height: 28px; }
-QScrollBar::handle:vertical:hover { background: #919CA8; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QScrollBar:horizontal { background: transparent; height: 8px; margin: 0 4px; }
-QScrollBar::handle:horizontal { background: #65717D; border-radius: 0; min-width: 28px; }
-QScrollBar::handle:horizontal:hover { background: #919CA8; }
-QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
-QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal { background: transparent; }
-QToolTip { background: #080A0D; color: #F5F7FA; border: 1px solid #F5F7FA; border-radius: 0; padding: 5px; font-family: "Cascadia Mono", "Consolas"; }
-"""
 
 
 def main(paths: list[str] | None = None) -> int:
@@ -1277,21 +1193,26 @@ def main(paths: list[str] | None = None) -> int:
     tray_mode = "--tray" in arguments
     arguments = [arg for arg in arguments if arg != "--tray"]
 
-    if platform.system() == "Windows":
-        try:
-            import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ic2v.desktop.app.1")
-        except Exception:
-            pass
+    # A later launch (Send to, Start menu) hands its folders to the running window.
+    instance = SingleInstance()
+    if instance.send_to_running(arguments, show=not tray_mode):
+        return 0
 
-    icon = _app_icon()
+    set_app_user_model_id()
+    icon = app_icon()
     if not icon.isNull():
         app.setWindowIcon(icon)
     window = MainWindow(arguments)
-    has_tray = hasattr(window, "tray_icon") and window.tray_icon.isVisible()
+    instance.paths_received.connect(window.receive_launch)
+    app.aboutToQuit.connect(window.shutdown_background_work)
+    instance.listen()
+    has_tray = window.tray_icon is not None and window.tray_icon.isVisible()
     if not tray_mode or not has_tray:
         window.show()
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        instance.close()
 
 
 if __name__ == "__main__":

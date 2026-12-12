@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+import os
 import sys
 import threading
 
@@ -39,6 +40,9 @@ class PlannedCollection:
     paths: tuple[Path, ...]
     label: str
     output_stem: str
+    # Subfolders with images, counted only when a "this folder only" job finds no
+    # frames, so the desktop app can suggest a nested-folder mode instead.
+    nested_collections: int = 0
 
     @property
     def frame_count(self) -> int:
@@ -95,7 +99,8 @@ def plan_collections(roots: list[Path], mode: NestedMode) -> list[PlannedCollect
     for root in roots:
         if mode == NestedMode.DIRECT:
             paths = tuple(discover(root))
-            jobs.append(PlannedCollection(root, root, paths, root.name, root.name))
+            nested = 0 if paths else len(discover_collections(root))
+            jobs.append(PlannedCollection(root, root, paths, root.name, root.name, nested))
         elif mode == NestedMode.FLATTEN:
             paths = tuple(discover_recursive(root))
             jobs.append(PlannedCollection(root, root, paths, root.name, root.name))
@@ -114,6 +119,27 @@ def plan_collections(roots: list[Path], mode: NestedMode) -> list[PlannedCollect
                     stem = root.name
                 jobs.append(PlannedCollection(root, directory, tuple(paths), label, stem))
     return jobs
+
+
+def predict_outputs(requested: list[Path]) -> list[Path]:
+    """Predict the names encoding.publish() picks if outputs are written in this order now.
+
+    Existing files and names claimed by earlier outputs in the list both push an
+    output to its next numbered name, exactly as publishing them one by one would.
+    """
+    claimed: set[str] = set()
+    predicted: list[Path] = []
+    for path in requested:
+        number = 1
+        while True:
+            candidate = encoding.candidate_name(path, number)
+            key = os.path.normcase(os.path.abspath(candidate))
+            if key not in claimed and not candidate.exists():
+                break
+            number += 1
+        claimed.add(key)
+        predicted.append(candidate)
+    return predicted
 
 
 def bundled_ffmpeg() -> str | None:

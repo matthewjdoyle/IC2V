@@ -12,7 +12,7 @@ from ic2v import encoding, service
 from ic2v.collection import ConversionCancelled
 from ic2v.service import (
     CancellationToken, ConversionRequest, NestedMode, Phase, convert_request,
-    default_output, plan_collections, validate_request,
+    default_output, plan_collections, predict_outputs, validate_request,
 )
 
 
@@ -108,3 +108,31 @@ def test_cancelled_request_never_starts_ffmpeg(images, tmp_path, monkeypatch):
             token=token,
         )
     assert not (tmp_path / "movie.mp4").exists()
+
+
+def test_direct_plan_counts_image_subfolders_only_when_the_root_has_no_frames(tmp_path):
+    root = tmp_path / "trip"
+    for name in ("day1", "day2"):
+        (root / name).mkdir(parents=True)
+        (root / name / "a.png").touch()
+    (root / "notes").mkdir()
+    [job] = plan_collections([root], NestedMode.DIRECT)
+    assert job.frame_count == 0
+    assert job.nested_collections == 2
+
+    (root / "cover.png").touch()
+    [job] = plan_collections([root], NestedMode.DIRECT)
+    assert job.frame_count == 1
+    assert job.nested_collections == 0
+
+
+def test_predicted_outputs_match_publish_numbering(tmp_path):
+    existing = tmp_path / "clip.mp4"
+    existing.touch()
+    other = tmp_path / "other.mp4"
+    assert predict_outputs([existing, other, other]) == [
+        tmp_path / "clip-2.mp4", other, tmp_path / "other-2.mp4",
+    ]
+    temporary = tmp_path / "encoded.tmp"
+    temporary.write_bytes(b"x")
+    assert encoding.publish(temporary, existing) == tmp_path / "clip-2.mp4"

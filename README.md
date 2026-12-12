@@ -13,7 +13,7 @@ Download `IC2V-windows-x64-setup.exe` under **Assets** on
 
 The installer includes Python, FFmpeg, and the desktop app. It installs for the
 current user and runs offline once downloaded. The release includes matching
-FFmpeg, Qt, and HEIF decoder source archives and SHA-256 checksums. Unsigned previews are
+FFmpeg and Qt source archives and SHA-256 checksums. Unsigned previews are
 labelled as prereleases. Windows may show a publisher or SmartScreen warning
 when opening a preview.
 
@@ -51,7 +51,15 @@ Drop one or more image folders onto the window, or pass folders to
 `ic2v-gui` as arguments. Each folder is queued as a separate collection. The
 default output is saved beside its source folder as `<folder-name>.mp4`.
 Settings, progress, warnings, cancellation, and collision-safe output naming
-are available without a terminal.
+are available without a terminal. Each row shows its playing time at the chosen
+frame rate, and the **Preview** pane plays the selected folder on the output
+canvas, with the chosen size, background, and image scaling. Long folders are
+previewed from evenly spaced sample frames but keep their real timing.
+
+Only one IC2V window runs at a time. Opening IC2V again, or sending folders to
+it, adds them to the open window, including when it is hidden in the system
+tray. Folders sent during a conversion are added when the queue finishes. When
+the window is hidden, a notification reports the result.
 
 The **Folder contents** setting controls nested folders:
 
